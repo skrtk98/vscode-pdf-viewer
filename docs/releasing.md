@@ -14,6 +14,7 @@ npm run package
 `npm run package` invokes `vscode:prepublish` to build the extension before creating the VSIX.
 The extension bundles its host code and copies the MuPDF runtime into `media/`, so packaging uses `--no-dependencies`.
 Install the resulting VSIX with **Extensions: Install from VSIX…** and check opening a PDF, zoom, search, and reload after a file update.
+[ui-check.md](ui-check.md) describes how to run these checks on a virtual display.
 
 ## Registry setup
 
