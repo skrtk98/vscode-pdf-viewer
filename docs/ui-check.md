@@ -6,6 +6,7 @@ It needs Xvfb, curl and Node.js 22 or later.
 Start VS Code with its own profile, outside the repository:
 
 ```sh
+npm ci
 npm run build
 dir=$(mktemp -d)
 mkdir -p "$dir/vscode" "$dir/user/User" "$dir/extensions"
@@ -55,4 +56,23 @@ The status bar shows the line.
 - Extension host logs are in `$dir/user/logs`.
 
 Stop it with `kill $vscode $xvfb` and delete `$dir`.
-For recompiling and reloading, use the TeX container described in [synctex.md](synctex.md#test-fixtures).
+
+## Recompiling and reloading
+
+The window shows the copy in `$dir/workspace`, so compile that copy.
+Define `tex` as in [synctex.md](synctex.md#test-fixtures), edit `$dir/workspace/synctex/main.tex`, and run:
+
+```sh
+tex "$dir/workspace/synctex" 'pdflatex -synctex=1 main.tex'
+```
+
+## Checking a packaged VSIX
+
+`--extensionDevelopmentPath` loads the checkout, so it does not notice files missing from the package.
+Before a release, install the VSIX into the same profile and start VS Code with the command above without `--extensionDevelopmentPath`:
+
+```sh
+npm run package
+"$dir/vscode/bin/code" --user-data-dir="$dir/user" --extensions-dir="$dir/extensions" \
+  --install-extension mupdf-viewer-X.Y.Z.vsix
+```

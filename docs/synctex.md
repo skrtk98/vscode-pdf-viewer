@@ -61,11 +61,11 @@ The recorded paths start with `/work/./`, so compile in a container with the sou
 
 ```sh
 docker build -t mupdf-viewer-tex - < scripts/ui-check/tex.Dockerfile
-tex() { docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/test/fixtures/$1:/work" mupdf-viewer-tex sh -c "$2"; }
+tex() { docker run --rm --user "$(id -u):$(id -g)" -v "$1:/work" mupdf-viewer-tex sh -c "$2"; }
 
-tex synctex        'pdflatex -synctex=1 main.tex'
-tex synctex-ja     'uplatex -synctex=1 main.tex && uplatex -synctex=1 main.tex && dvipdfmx main.dvi'
-tex synctex-ja-par 'uplatex -synctex=1 main.tex && dvipdfmx main.dvi'
+tex "$PWD/test/fixtures/synctex" 'pdflatex -synctex=1 main.tex'
+tex "$PWD/test/fixtures/synctex-ja" 'uplatex -synctex=1 main.tex && uplatex -synctex=1 main.tex && dvipdfmx main.dvi'
+tex "$PWD/test/fixtures/synctex-ja-par" 'uplatex -synctex=1 main.tex && dvipdfmx main.dvi'
 ```
 
 This reproduces the SyncTeX data of the committed fixtures exactly.
