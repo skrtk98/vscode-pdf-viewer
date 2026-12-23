@@ -2,7 +2,7 @@
   "name": "mupdf-viewer",
   "displayName": "MuPDF Viewer",
   "description": "PDF viewer that auto-reloads when your LaTeX or Typst output changes, with Ctrl+Click to jump to the LaTeX source (SyncTeX), mouse-centered zoom, search, and outline navigation. Powered by MuPDF.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "icon": "media/icon.png",
   "engines": {
     "vscode": "^1.85.0"
