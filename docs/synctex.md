@@ -53,8 +53,6 @@ In a real VS Code window on Linux ([how](ui-check.md)), these worked with 1.1.0:
 
 Not checked in a real window: macOS (`Cmd+click`) and Windows.
 
-Rotation applied with the viewer's button is reset when the PDF reloads. This is the existing behavior of the viewer, not part of SyncTeX.
-
 ## Test fixtures
 
 The recorded paths start with `/work/./`, so compile in a container with the sources mounted at `/work`:

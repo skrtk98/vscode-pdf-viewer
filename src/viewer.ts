@@ -519,7 +519,7 @@ function drawSelectionHighlight(): void {
 /**
  * Open and display a PDF document from raw bytes.
  *
- * Handles password authentication, resets per-document state (rotations,
+ * Handles password authentication, resets per-document state (selection,
  * stext cache, search), applies default zoom from settings, builds the outline
  * tree, and starts the thumbnail worker.  Posts a `requestPassword` message to
  * the host when the document is encrypted and no password is provided.
@@ -536,6 +536,9 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
     doc = null;
   }
 
+  // A version that fails to open (for example, written halfway through a build) must not drop
+  // rotations that the next good version still needs.
+  const previousRotations = new Map(pageRotations);
   try {
     const newDoc = mupdf.Document.openDocument(data, 'application/pdf');
 
@@ -563,7 +566,11 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
 
     doc = newDoc;
     totalPages = doc.countPages();
-    pageRotations = new Map();
+    // Keep rotations across reloads (the viewer shows one file), keyed by page
+    // number; drop those for pages the new version no longer has.
+    for (const pageIndex of [...pageRotations.keys()]) {
+      if (pageIndex >= totalPages) pageRotations.delete(pageIndex);
+    }
     pageDimensionsCache.clear();
     stextCache.forEach(s => s.destroy());
     stextCache.clear();
@@ -607,6 +614,7 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
     return 'opened';
 
   } catch (err) {
+    pageRotations = previousRotations;
     const msg = err instanceof Error ? err.message : String(err);
     vscode.postMessage({ type: 'error', message: `Failed to open PDF: ${msg}` });
     showStatus(`Error: ${msg}`);

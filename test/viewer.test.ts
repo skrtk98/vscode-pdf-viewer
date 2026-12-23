@@ -489,3 +489,110 @@ describe('transformed viewer interactions', () => {
     expect(viewer.messages).toContainEqual({ type: 'openExternal', url: 'https://example.com/tile' });
   });
 });
+
+describe('page rotation across reloads', () => {
+  const fixture = (name: string) => new Uint8Array(readFileSync(`test/fixtures/${name}.pdf`));
+  const encrypted = () => {
+    const doc = mupdf.Document.openDocument(readFileSync('test/fixtures/multi-page.pdf'), 'application/pdf') as mupdf.PDFDocument;
+    const buffer = doc.saveToBuffer('encrypt=aes-256,user-password=secret,owner-password=owner');
+    const bytes = new Uint8Array(buffer.asUint8Array());
+    buffer.destroy(); doc.destroy();
+    return bytes;
+  };
+  const rotate = async (page: number) => {
+    viewer!.evaluate(`currentPage = ${page};`);
+    await viewer!.element('btn-rotate').dispatch('click');
+  };
+  const pageSize = (page: number) => viewer!.evaluate(`JSON.stringify(getPageDimensions(${page}))`);
+
+  for (const mode of ['single', 'scroll']) {
+    it(`keeps rotated pages rotated when the PDF reloads in ${mode} mode`, async () => {
+      viewer = createViewer();
+      viewer.evaluate(`viewMode = '${mode}';`);
+      await viewer.loadData(fixture('multi-page'), { loadId: 0 });
+      const upright = pageSize(1);
+      await rotate(1);
+      const rotated = pageSize(1);
+      expect(rotated).not.toBe(upright);
+
+      await viewer.loadData(fixture('multi-page'), { loadId: 1 });
+      expect(viewer.evaluate('getRotation(1)')).toBe(90);
+      expect(viewer.evaluate('getRotation(0)')).toBe(0);
+      expect(pageSize(1)).toBe(rotated);
+      if (mode === 'scroll') {
+        const { width, height } = JSON.parse(rotated);
+        const wrapper = viewer.element('scroll-container').querySelector('[data-page="1"]')!;
+        expect(wrapper.style.width).toBe(`${Math.round(width * viewer.evaluate('scale'))}px`);
+        expect(wrapper.style.height).toBe(`${Math.round(height * viewer.evaluate('scale'))}px`);
+      } else {
+        viewer.evaluate('currentPage = 1; renderPage();');
+        const canvas = viewer.element('pdf-canvas');
+        expect(canvas.width > canvas.height).toBe(JSON.parse(rotated).width > JSON.parse(rotated).height);
+        expect(canvas.width > canvas.height).not.toBe(JSON.parse(upright).width > JSON.parse(upright).height);
+      }
+    });
+  }
+
+  it('rebuilds the scroll layout with the same page sizes, so the restored position shows the same page', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'scroll';`);
+    await viewer.loadData(fixture('multi-page'), { loadId: 0 });
+    await rotate(0);
+    await rotate(2);
+    const layout = () => viewer!.element('scroll-container').querySelectorAll('.scroll-page')
+      .map(page => `${page.style.width}x${page.style.height}`).join();
+    const before = layout();
+    viewer.element('canvas-container').scrollTop = 1234;
+    await viewer.loadData(fixture('multi-page'), { loadId: 1 });
+    expect(layout()).toBe(before);
+    expect(viewer.element('canvas-container').scrollTop).toBe(1234);
+  });
+
+  it('keeps rotations when a reload fails to open the new version', async () => {
+    viewer = createViewer();
+    await viewer.loadData(fixture('multi-page'), { loadId: 0 });
+    await rotate(3);
+    // The page count can be read, but loading the page tree fails later.
+    const broken = new TextEncoder().encode([
+      '%PDF-1.4',
+      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+      '2 0 obj << /Type /Pages /Count 1 /Kids [null] >> endobj',
+      'trailer << /Root 1 0 R >>', '%%EOF', '',
+    ].join('\n'));
+    await viewer.loadData(broken, { loadId: 1 });
+    expect(viewer.messages.some(m => m.type === 'error')).toBe(true);
+    await viewer.loadData(fixture('multi-page'), { loadId: 2 });
+    expect(viewer.evaluate('getRotation(3)')).toBe(90);
+  });
+
+  it('drops rotations of pages that no longer exist after a reload', async () => {
+    viewer = createViewer();
+    await viewer.loadData(fixture('multi-page'), { loadId: 0 });
+    await rotate(0);
+    await rotate(3);
+    await viewer.loadData(fixture('simple'), { loadId: 1 });
+    expect(viewer.evaluate('[...pageRotations.keys()].join()')).toBe('0');
+    await viewer.loadData(fixture('multi-page'), { loadId: 2 });
+    expect(viewer.evaluate('getRotation(3)')).toBe(0);
+  });
+
+  it('keeps rotations when an encrypted PDF reloads and the password is entered again', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.loadData(encrypted(), { loadId: 0, password: 'secret' });
+    await rotate(2);
+    const rotated = pageSize(2);
+    viewer.evaluate('globalThis.firstDoc = doc;');
+    await viewer.loadData(encrypted(), { loadId: 1 });
+    expect(viewer.messages.at(-1)).toEqual({ type: 'requestPassword', loadId: 1 });
+    await viewer.window.dispatch('message', { data: { type: 'password', loadId: 1, password: 'secret' } });
+    expect(viewer.messages.filter(m => m.type === 'error')).toEqual([]);
+    expect(viewer.evaluate('doc !== null && doc !== globalThis.firstDoc')).toBe(true);
+    expect(viewer.evaluate('activeLoadId')).toBe(1);
+    expect(viewer.evaluate('getRotation(2)')).toBe(90);
+    viewer.evaluate('currentPage = 2; renderPage();');
+    const canvas = viewer.element('pdf-canvas');
+    const { width, height } = JSON.parse(rotated);
+    expect(canvas.width > canvas.height).toBe(width > height);
+  });
+});

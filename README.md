@@ -107,7 +107,7 @@ Right-click on an image to copy it as PNG.
 
 ### Rotation
 
-Click the rotate button to rotate the current page 90° clockwise.
+Click the rotate button to rotate the current page 90° clockwise. The rotation is kept when the PDF reloads.
 
 ## Settings
 

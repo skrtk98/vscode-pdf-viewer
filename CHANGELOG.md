@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.1.1]
+
+Pages you rotate in the viewer stay rotated when the PDF is rebuilt.
+
+### Fixed
+- Pages rotated with the toolbar button keep their rotation when the PDF changes on disk and reloads, including encrypted PDFs after the password is entered again. Rotation stays with the page number; if the new version has fewer pages, rotations of the missing pages are dropped.
+
+### Internal
+- Updated MuPDF to 1.28.6.
+- Applied available security fixes to development dependencies.
+- Added a CI workflow that type-checks, tests and packages the extension on pushes to `main` and on pull requests.
+
+---
+
 ## [1.1.0]
 
 Ctrl+Click a spot in a LaTeX PDF to open the source line that produced it.
