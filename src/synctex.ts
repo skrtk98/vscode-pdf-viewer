@@ -54,9 +54,10 @@ interface SyncBox extends SyncNode {
 }
 
 interface SyncPage {
+  /** Horizontal boxes (usually typeset lines), in file order. */
   boxes: SyncBox[];
-  /** Every record on the page, used when no box is near the point. */
-  nodes: SyncNode[];
+  /** Every record on the page, boxes included, used when no box is near the point. */
+  nodes: (SyncNode | SyncBox)[];
 }
 
 export interface SyncTexData {
@@ -179,16 +180,18 @@ export function parseSyncTex(text: string): SyncTexData {
     if (!match) continue;
     if (match[5] !== '=') lastY = Number(match[5]);
     const node: SyncNode = { kind: match[1], tag: Number(match[2]), line: Number(match[3]), x: Number(match[4]), y: lastY };
-    page.nodes.push(node);
     if (box) {
       const record: SyncBox = {
         ...node, width: Number(box[6]), height: Number(box[7]), depth: Number(box[8]), nodes: [], children: [],
       };
+      // The page list holds the box itself so that forward search knows its size.
+      page.nodes.push(record);
       if (parent) parent.children.push(record);
       if (box[1] === '(') page.boxes.push(record);
       if (box[1] === '(' || box[1] === '[') open.push(record);
       else parent?.nodes.push(node);
     } else {
+      page.nodes.push(node);
       parent?.nodes.push(node);
     }
   }
@@ -323,6 +326,90 @@ export function syncTexLookup(
   return result ? { file: data.inputs.get(result.tag)!, line: result.line } : undefined;
 }
 
+/** A rectangle on a page, in PDF points from the top-left corner of the page (the MediaBox). */
+export interface SyncTexRect {
+  /** One-based page number. */
+  page: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const isBox = (node: SyncNode): node is SyncBox => 'width' in node;
+
+/**
+ * Find where a source line was typeset (forward search).
+ *
+ * Returns the first typeset line, in page order, whose records carry the source line: the line
+ * box that directly holds a kern, glue, math or current-point record of that line. Words have no
+ * records of their own, and these records carry the line of the text around them (see
+ * {@link syncTexLookup}). A line where TeX only finished a paragraph maps to the paragraph's last
+ * typeset line. If no line box holds a record of the line, a box or record of that line elsewhere
+ * on the page is used instead, smallest first.
+ *
+ * A line with no records (comments, blank lines, and in pLaTeX and upLaTeX some lines that
+ * continue a paragraph) is replaced by the nearest earlier line that has records, or the nearest
+ * later one if there is none.
+ *
+ * @param tags - Input tags of the source file (one file can be opened more than once).
+ * @param line - One-based source line.
+ */
+export function syncTexForward(data: SyncTexData, tags: ReadonlySet<number>, line: number): SyncTexRect | undefined {
+  const pages = [...data.pages.keys()].sort((a, b) => a - b);
+  const ours = (node: SyncNode) => tags.has(node.tag) && node.line >= 1 && node.kind !== 'f';
+
+  let before = 0;
+  let after = Infinity;
+  for (const number of pages) {
+    for (const node of data.pages.get(number)!.nodes) {
+      if (!ours(node)) continue;
+      if (node.line <= line && node.line > before) before = node.line;
+      if (node.line > line && node.line < after) after = node.line;
+    }
+  }
+  const target = before > 0 ? before : after;
+  if (!Number.isFinite(target)) return undefined;
+  const matches = (node: SyncNode) => ours(node) && node.line === target;
+
+  const rect = (page: number, x: number, top: number, width: number, height: number): SyncTexRect => ({
+    page,
+    x: Math.min(x, x + width) * data.scale + data.xOffset,
+    y: top * data.scale + data.yOffset,
+    width: Math.abs(width) * data.scale,
+    height: Math.max(0, height) * data.scale,
+  });
+  const boxRect = (page: number, box: SyncBox) => rect(page, box.x, box.y - box.height, box.width, box.height + box.depth);
+  const above = (a: SyncBox, b: SyncBox) => a.y - a.height - (b.y - b.height) || a.x - b.x;
+
+  for (const number of pages) {
+    const sheet = data.pages.get(number)!;
+    // Records with the line box's own line mark where TeX finished the paragraph (often the blank
+    // line after it) and appear in every line of the paragraph, so they only count when the line
+    // has no other match; the paragraph's last typeset line is then the best place.
+    const own = (box: SyncBox, node: SyncNode) => node.tag === box.tag && node.line === box.line;
+    const lines = sheet.boxes.filter(box => box.nodes.some(node => matches(node) && !own(box, node))).sort(above);
+    if (lines.length > 0) return boxRect(number, lines[0]);
+    const ends = sheet.boxes.filter(box => box.nodes.some(matches)).sort(above);
+    if (ends.length > 0) return boxRect(number, ends[ends.length - 1]);
+    const others = sheet.nodes.filter(matches);
+    if (others.length === 0) continue;
+    // Prefer small boxes (a void box, a rule) over a vertical box that can span the whole page.
+    const boxes = others.filter(isBox).sort((a, b) =>
+      Math.abs(a.width) * (a.height + a.depth) - Math.abs(b.width) * (b.height + b.depth));
+    const points = others.filter(node => !isBox(node));
+    if (boxes.length > 0 && (points.length === 0 || boxes[0].kind !== '[')) return boxRect(number, boxes[0]);
+    if (points.length > 0) {
+      // A record is a point on the baseline; mark a line-sized spot above it.
+      const point = points.sort((a, b) => a.y - b.y || a.x - b.x)[0];
+      const size = 10 / data.scale;
+      return rect(number, point.x, point.y - size, 0, size * 1.2);
+    }
+    return boxRect(number, boxes[0]);
+  }
+  return undefined;
+}
+
 /** The subset of `path.posix` / `path.win32` used to resolve input paths. */
 export interface PathApi {
   isAbsolute(p: string): boolean;
@@ -368,4 +455,24 @@ export function sourcePathCandidates(
 function isInside(file: string, dir: string, api: PathApi): boolean {
   const relative = api.relative(dir, file);
   return relative !== '' && !relative.startsWith('..') && !api.isAbsolute(relative);
+}
+
+/**
+ * Input tags of a SyncTeX file whose recorded path resolves to `file`: the reverse of the lookup
+ * done for inverse search with {@link sourcePathCandidates}, using the same directories.
+ *
+ * @param same - Compares two paths of the platform (case-insensitively on Windows).
+ */
+export function inputTagsForFile(
+  data: SyncTexData, file: string, pdfDir: string, api: PathApi, parentDirs: string[] = [], workspaces: string[] = [],
+  same: (a: string, b: string) => boolean = (a, b) => a === b,
+): Set<number> {
+  const target = api.normalize(file);
+  const tags = new Set<number>();
+  for (const [tag, recorded] of data.inputs) {
+    if (sourcePathCandidates(recorded, pdfDir, api, parentDirs, workspaces).some(candidate => same(candidate, target))) {
+      tags.add(tag);
+    }
+  }
+  return tags;
 }

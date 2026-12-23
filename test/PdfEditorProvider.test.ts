@@ -72,6 +72,10 @@ vi.mock('vscode', () => {
 
   const mockWebviewPanel = {
     webview: mockWebview,
+    visible: true,
+    viewColumn: 1,
+    reveal: vi.fn(),
+    onDidChangeViewState: () => ({ dispose: vi.fn() }),
     onDidDispose: (cb: () => void) => {
       setOnDidDisposeCb(cb);
       return { dispose: vi.fn() };
@@ -93,6 +97,9 @@ vi.mock('vscode', () => {
     },
     env: {
       openExternal: mockOpenExternal,
+    },
+    commands: {
+      executeCommand: vi.fn().mockResolvedValue(undefined),
     },
     window: {
       showInputBox: mockShowInputBox,
@@ -123,7 +130,7 @@ vi.mock('vscode', () => {
         if (/^\s|^https?:\/\/\//i.test(url)) throw new Error('malformed');
         return { scheme: url.slice(0, Math.max(0, url.indexOf(':'))), toString: () => url };
       },
-      file: (p: string) => ({ scheme: 'file', path: p, fsPath: p, toString: () => p }),
+      file: (p: string) => ({ scheme: 'file', authority: '', path: p, fsPath: p, toString: () => p }),
     },
     RelativePattern: vi.fn(function () { return {}; }),
     mockWebviewPanel,
@@ -912,5 +919,178 @@ describe('SyncTeX inverse search', () => {
     await getOnDidReceiveCb()?.({ type: 'syncTexInverse', loadId: 0, page, x, y });
     expect(vscode.window.showTextDocument).not.toHaveBeenCalled();
     expect(vscode.workspace.fs.stat).not.toHaveBeenCalled();
+  });
+});
+
+describe('SyncTeX forward search', () => {
+  const fixture = path.resolve('test/fixtures/synctex');
+  let dir: string;
+  let provider: PdfEditorProvider;
+  let panel: vscode.WebviewPanel & { visible: boolean; reveal: ReturnType<typeof vi.fn> };
+  afterEach(() => {
+    panel.visible = true;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function project() {
+    dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'synctex-'));
+    fs.mkdirSync(path.join(dir, 'chapters'));
+    for (const file of ['main.synctex.gz', 'main.tex', 'chapters/part.tex']) {
+      fs.copyFileSync(path.join(fixture, file), path.join(dir, file));
+    }
+    fs.copyFileSync(path.join(fixture, 'main.pdf'), path.join(dir, 'main.pdf'));
+    const real = (uri: { fsPath?: string; path: string }) => uri.fsPath ?? uri.path;
+    ({ provider, panel } = await setup(new Uint8Array([1]), 'file', '', path.join(dir, 'main.pdf')) as never);
+    panel.reveal.mockClear();
+    vi.mocked(vscode.workspace.fs.stat).mockImplementation(async (uri) => {
+      const stat = fs.statSync(real(uri as never));
+      return { type: stat.isFile() ? 1 : 2, mtime: stat.mtimeMs, ctime: 0, size: stat.size } as vscode.FileStat;
+    });
+    vi.mocked(vscode.workspace.fs.readFile).mockImplementation(async (uri) => fs.readFileSync(real(uri as never)));
+    vi.mocked(vscode.window.showInformationMessage).mockClear();
+  }
+
+  /** A text editor on a fixture source with the cursor on a one-based line. */
+  const editor = (file: string, line: number, uri = vscode.Uri.file(path.join(dir, file))) => ({
+    document: textDocument(uri), selection: { active: { line: line - 1 } },
+  }) as unknown as vscode.TextEditor;
+  const forwardMessages = () => mockPostMessage.mock.calls.map(([m]) => m).filter(m => m.type === 'syncTexForward');
+
+  it('asks the viewer to show the typeset line of the cursor line', async () => {
+    await project();
+    await provider.syncTexForward(editor('main.tex', 8));
+    const [message] = forwardMessages();
+    expect(message).toMatchObject({ type: 'syncTexForward', loadId: 0, page: 1 });
+    // "A second paragraph starts here." is typeset about 185 points from the top of page 1.
+    expect(message.y).toBeGreaterThan(180);
+    expect(message.y).toBeLessThan(190);
+    expect(message.width).toBeGreaterThan(300);
+    expect(panel.reveal).not.toHaveBeenCalled();
+  });
+
+  it('finds lines of an included file, whose recorded path is from another machine', async () => {
+    await project();
+    await provider.syncTexForward(editor('chapters/part.tex', 2));
+    expect(forwardMessages()).toEqual([expect.objectContaining({ page: 1 })]);
+  });
+
+  it('uses the text above a blank cursor line', async () => {
+    await project();
+    await provider.syncTexForward(editor('main.tex', 7));
+    await provider.syncTexForward(editor('main.tex', 6));
+    const [blank, text] = forwardMessages();
+    expect(blank).toEqual(text);
+  });
+
+  it('brings a hidden viewer forward without taking focus', async () => {
+    await project();
+    panel.visible = false;
+    await provider.syncTexForward(editor('main.tex', 8));
+    expect(panel.reveal).toHaveBeenCalledWith(1, true);
+  });
+
+  it('explains when no open PDF has SyncTeX data for the file', async () => {
+    await project();
+    fs.writeFileSync(path.join(dir, 'other.tex'), 'text\n');
+    await provider.syncTexForward(editor('other.tex', 1));
+    expect(forwardMessages()).toEqual([]);
+    expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining('No open PDF has SyncTeX data for other.tex'));
+  });
+
+  it('ignores a source on another file system with the same path', async () => {
+    await project();
+    const remote = { ...vscode.Uri.file(path.join(dir, 'main.tex')), scheme: 'vscode-remote', authority: 'host' } as vscode.Uri;
+    await provider.syncTexForward(editor('main.tex', 8, remote));
+    expect(forwardMessages()).toEqual([]);
+  });
+
+  it('asks for a source file when there is no text editor', async () => {
+    await project();
+    await provider.syncTexForward(undefined);
+    expect(forwardMessages()).toEqual([]);
+    expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining('Open a LaTeX source file'));
+  });
+
+  it('asks to open the PDF first when no viewer is open', async () => {
+    await project();
+    getOnDidDisposeCb()?.();
+    await provider.syncTexForward(editor('main.tex', 8));
+    expect(forwardMessages()).toEqual([]);
+    expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining('Open the PDF built from this file first'));
+  });
+
+  it('sets a context key while a viewer is open', async () => {
+    vi.mocked(vscode.commands.executeCommand).mockClear();
+    await project();
+    expect(vscode.commands.executeCommand).toHaveBeenLastCalledWith('setContext', 'pdfViewer.viewerOpen', true);
+    getOnDidDisposeCb()?.();
+    expect(vscode.commands.executeCommand).toHaveBeenLastCalledWith('setContext', 'pdfViewer.viewerOpen', false);
+  });
+
+  it('refuses while the SyncTeX data is newer than the PDF being built', async () => {
+    await project();
+    const now = Date.now();
+    const recent = new Date(now - 10_000);
+    const old = new Date(now - 60_000);
+    fs.utimesSync(path.join(dir, 'main.synctex.gz'), recent, recent);
+    fs.utimesSync(path.join(dir, 'main.pdf'), old, old);
+    await provider.syncTexForward(editor('main.tex', 8));
+    expect(forwardMessages()).toEqual([]);
+    expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining('newer than the PDF'));
+  });
+
+  it('sends the load the SyncTeX data belongs to when the PDF is being reloaded', async () => {
+    await project();
+    vi.useFakeTimers();
+    try {
+      getOnDidChangeCb()?.({ path: path.join(dir, 'main.pdf') });
+      vi.useRealTimers();
+      await provider.syncTexForward(editor('main.tex', 8));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(forwardMessages()).toEqual([expect.objectContaining({ loadId: 1 })]);
+  });
+
+  it('prefers visible viewers, then the most recently active one', async () => {
+    await project();
+    const calls: string[] = [];
+    const fake = (name: string, visible: boolean, lastActive: number, answer: 'handled' | 'not-in-data') => ({
+      panel: { visible }, lastActive,
+      syncTexForward: async () => { calls.push(name); return answer; },
+    });
+    const viewers = (provider as unknown as { viewers: Set<unknown> }).viewers;
+    viewers.clear();
+    viewers.add(fake('hidden-recent', false, 9, 'handled'));
+    viewers.add(fake('visible-old', true, 1, 'not-in-data'));
+    viewers.add(fake('visible-new', true, 5, 'not-in-data'));
+    await provider.syncTexForward(editor('main.tex', 8));
+    expect(calls).toEqual(['visible-new', 'visible-old', 'hidden-recent']);
+  });
+});
+
+describe('forward search command', () => {
+  it('uses the only visible text editor when the PDF has focus', async () => {
+    const registered = new Map<string, () => unknown>();
+    (vscode as unknown as { commands: Record<string, unknown> }).commands.registerCommand =
+      vi.fn((id: string, cb: () => unknown) => { registered.set(id, cb); return { dispose() {} }; });
+    (vscode.window as unknown as { registerCustomEditorProvider: unknown }).registerCustomEditorProvider = vi.fn(() => ({ dispose() {} }));
+    const { activate } = await import('../src/extension');
+    activate(makeContext() as unknown as vscode.ExtensionContext);
+    const spy = vi.spyOn(PdfEditorProvider.prototype, 'syncTexForward').mockResolvedValue();
+    const source = { document: {} };
+    const win = vscode.window as unknown as { activeTextEditor: unknown; visibleTextEditors: unknown[] };
+    try {
+      win.activeTextEditor = undefined;
+      win.visibleTextEditors = [source];
+      await registered.get('pdfViewer.syncTexForward')!();
+      expect(spy).toHaveBeenLastCalledWith(source);
+      win.visibleTextEditors = [source, { document: {} }];
+      await registered.get('pdfViewer.syncTexForward')!();
+      expect(spy).toHaveBeenLastCalledWith(undefined);
+    } finally {
+      spy.mockRestore();
+      win.visibleTextEditors = [];
+    }
   });
 });

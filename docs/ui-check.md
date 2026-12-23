@@ -51,11 +51,18 @@ node scripts/ui-check/vscode-cdp.mjs '[{"click":[645,387],"mods":2}, {"wait":200
 The text "This sentence lives in an included file." should open line 2 of `chapters/part.tex`.
 The status bar shows the line.
 
+- Recent versions of VS Code show a welcome dialog in a new profile. Take a screenshot first and close it (its close button, or **Continue without Signing In**) before sending other input.
+- If VS Code asks which of several default editors to use for PDFs, choose **Keep MuPDF Viewer**.
 - Open the PDF through the window rather than on the command line: a PDF passed at startup can open in the text editor before the extension is registered.
 - When testing coordinates, use pages with text in several places. The lookup falls back to the nearest text, so a page with a single line passes even when the position is wrong.
 - Extension host logs are in `$dir/user/logs`.
 
 Stop it with `kill $vscode $xvfb` and delete `$dir`.
+
+## Forward search
+
+Open `synctex/main.tex` beside the PDF through Quick Open, put the cursor on a line, and run **MuPDF Viewer: Show Line in PDF (SyncTeX)** from the Command Palette (`Ctrl+Shift+P`).
+Take the screenshot within 2 seconds, while the marker is shown.
 
 ## Recompiling and reloading
 

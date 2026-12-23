@@ -368,3 +368,22 @@ body {
   background: var(--vscode-menu-selectionBackground, #094771);
   color: var(--vscode-menu-selectionForeground, #ffffff);
 }
+
+/* Forward search (SyncTeX): briefly marks where the source line was typeset. */
+.synctex-marker {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 3px;
+  background: rgba(255, 196, 0, 0.35);
+  outline: 2px solid rgba(255, 140, 0, 0.9);
+  animation: synctex-marker-fade 2s ease-in forwards;
+}
+
+@keyframes synctex-marker-fade {
+  0%, 60% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .synctex-marker { animation: none; }
+}

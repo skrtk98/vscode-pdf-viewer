@@ -596,3 +596,98 @@ describe('page rotation across reloads', () => {
     expect(canvas.width > canvas.height).toBe(width > height);
   });
 });
+
+describe('SyncTeX forward search', () => {
+  const target = (extra: Record<string, unknown> = {}) =>
+    ({ type: 'syncTexForward', loadId: 0, page: 2, x: 72, y: 100, width: 200, height: 10, ...extra });
+  const send = (msg: Record<string, unknown>) => viewer!.window.dispatch('message', { data: msg });
+  const markers = (root: any) => root.querySelectorAll('.synctex-marker');
+  const px = (value: string) => parseFloat(value);
+
+  it('goes to the page and marks the rectangle in single-page mode', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 0 });
+    await send(target());
+    expect(viewer.evaluate('currentPage')).toBe(1);
+    const [marker] = markers(viewer.element('canvas-wrapper'));
+    const scale = viewer.evaluate('scale');
+    expect(px(marker.style.left)).toBeCloseTo(72 * scale - 2);
+    expect(px(marker.style.top)).toBeCloseTo(100 * scale - 2);
+    expect(px(marker.style.width)).toBeCloseTo(200 * scale + 4);
+    expect(px(marker.style.height)).toBeCloseTo(10 * scale + 4);
+  });
+
+  it('marks the rectangle on its page in scroll mode and replaces an earlier marker', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'scroll';`);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 0 });
+    await send(target({ page: 3 }));
+    await send(target({ page: 3, y: 300 }));
+    const page = viewer.element('scroll-container').querySelector('[data-page="2"]')!;
+    const all = markers(viewer.element('scroll-container'));
+    expect(all).toHaveLength(1);
+    expect(all[0].parent).toBe(page);
+    expect(px(all[0].style.top)).toBeCloseTo(300 * viewer.evaluate('scale') - 2);
+  });
+
+  it('follows the viewer rotation', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 0 });
+    viewer.evaluate('pageRotations.set(1, 90);');
+    await send(target());
+    const [marker] = markers(viewer.element('canvas-wrapper'));
+    const scale = viewer.evaluate('scale');
+    expect(px(marker.style.width)).toBeCloseTo(10 * scale + 4);
+    expect(px(marker.style.height)).toBeCloseTo(200 * scale + 4);
+  });
+
+  it('converts from the MediaBox with the page /Rotate and CropBox, as the inverse of Ctrl+click', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.load('with-links');
+    viewer.evaluate(`{ const o = doc.loadPage(0).getObject(); const box = (v) => { const a = doc.newArray(); for (const n of v) a.push(n); return a; };
+      o.put('MediaBox', box([0, 0, 612, 792])); o.put('CropBox', box([50, 60, 560, 760])); o.put('Rotate', 90); }
+      pageDimensionsCache.clear(); renderPage();`);
+    const back = viewer.evaluate(`{ const r = syncTexRectToPage(0, { page: 1, x: 100, y: 92, width: 0, height: 0 }); syncTexPoint(0, { x: r[0], y: r[1] }) }`);
+    expect(back.x).toBeCloseTo(100, 6);
+    expect(back.y).toBeCloseTo(92, 6);
+  });
+
+  it('waits for a newer PDF version that is still loading', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 0 });
+    await send(target({ loadId: 1 }));
+    expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(0);
+    expect(viewer.evaluate('currentPage')).toBe(0);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 1 });
+    expect(viewer.evaluate('currentPage')).toBe(1);
+    expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(1);
+  });
+
+  it('ignores targets for an older version and pages that do not exist', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 1 });
+    await send(target({ loadId: 0 }));
+    await send(target({ loadId: 1, page: 9 }));
+    await send(target({ loadId: 1, x: Number.NaN }));
+    expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(0);
+    expect(viewer.evaluate('currentPage')).toBe(0);
+    expect(viewer.evaluate('pendingSyncTexTarget')).toBeNull();
+  });
+
+  it('removes the marker when the zoom changes or the PDF reloads', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 0 });
+    await send(target());
+    viewer.evaluate('applyScale(2);');
+    expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(0);
+    await send(target());
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 1 });
+    expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(0);
+  });
+});

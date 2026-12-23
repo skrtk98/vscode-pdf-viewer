@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import * as zlib from 'zlib';
 import { promisify } from 'util';
-import { parseSyncTex, syncTexLookup, sourcePathCandidates, SyncTexData } from './synctex';
+import { parseSyncTex, syncTexLookup, syncTexForward, sourcePathCandidates, inputTagsForFile, SyncTexData } from './synctex';
 
 const gunzip = promisify(zlib.gunzip);
 /** Largest SyncTeX file read, compressed or not; a long book is a few tens of megabytes. */
@@ -57,11 +57,68 @@ export function clampSetting(value: unknown, min: number, max: number, fallback:
   return Math.min(max, Math.max(min, value));
 }
 
+/** Context key set while at least one PDF is open in the viewer. */
+export const VIEWER_OPEN_CONTEXT = 'pdfViewer.viewerOpen';
+
+/** What a viewer did with a forward-search request. */
+type ForwardResult = 'handled' | 'not-in-data';
+
+/** An open viewer, as seen by commands that act on PDFs from elsewhere. */
+interface ViewerHandle {
+  readonly panel: vscode.WebviewPanel;
+  /** Order in which viewers were last active; higher is more recent. */
+  lastActive: number;
+  /** Show where a source line was typeset, if this PDF's SyncTeX data includes the file. */
+  syncTexForward(file: vscode.Uri, line: number): Promise<ForwardResult>;
+}
+
 export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<PdfDocument> {
   private readonly context: vscode.ExtensionContext;
+  private readonly viewers = new Set<ViewerHandle>();
+  private activation = 0;
 
   constructor(context: vscode.ExtensionContext) {
     this.context = context;
+  }
+
+  private updateViewerContext(): void {
+    void vscode.commands?.executeCommand('setContext', VIEWER_OPEN_CONTEXT, this.viewers.size > 0);
+  }
+
+  /**
+   * Forward search: scroll an open PDF to where the active editor's line was typeset.
+   *
+   * Tries the open viewers whose SyncTeX data includes the editor's file, visible ones first,
+   * then the most recently active. A hidden viewer is brought forward without taking focus.
+   */
+  async syncTexForward(editor: vscode.TextEditor | undefined): Promise<void> {
+    if (!editor) {
+      vscode.window.showInformationMessage('MuPDF Viewer: Open a LaTeX source file to show its position in the PDF.');
+      return;
+    }
+    const source = editor.document;
+    let line = Math.min(Math.max(editor.selection.active.line, 0), Math.max(source.lineCount - 1, 0));
+    // As with inverse search, a blank line is taken to mean the text just above it.
+    if (source.lineAt(line).isEmptyOrWhitespace) {
+      for (let previous = line - 1; previous >= 0 && line - previous <= 3; previous--) {
+        if (!source.lineAt(previous).isEmptyOrWhitespace) {
+          line = previous;
+          break;
+        }
+      }
+    }
+    const viewers = [...this.viewers].sort((a, b) =>
+      Number(b.panel.visible) - Number(a.panel.visible) || b.lastActive - a.lastActive);
+    for (const viewer of viewers) {
+      if (await viewer.syncTexForward(source.uri, line + 1) === 'handled') return;
+    }
+    const name = path.posix.basename(source.uri.path);
+    vscode.window.showInformationMessage(
+      viewers.length === 0
+        ? 'MuPDF Viewer: Open the PDF built from this file first.'
+        : `MuPDF Viewer: No open PDF has SyncTeX data for ${name}. Compile with SyncTeX enabled ` +
+          '(for example, pdflatex -synctex=1).'
+    );
   }
 
   /**
@@ -217,7 +274,8 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       return { data: await syncTex!.data, mtime: stat.mtime };
     };
 
-    const findSource = async (recorded: string): Promise<vscode.Uri | undefined> => {
+    // Directories where sources recorded in the SyncTeX file are looked for (see sourcePathCandidates).
+    const sourceContext = () => {
       const local = document.uri.scheme === 'file';
       const api = local ? path : path.posix;
       const toPath = (uri: vscode.Uri) => local ? uri.fsPath : uri.path;
@@ -239,6 +297,11 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       const workspaces = (vscode.workspace.workspaceFolders ?? [])
         .filter((f) => f.uri.scheme === document.uri.scheme && f.uri.authority === document.uri.authority)
         .map((f) => toPath(f.uri));
+      return { local, api, toPath, pdfDir, roots, workspaces };
+    };
+
+    const findSource = async (recorded: string): Promise<vscode.Uri | undefined> => {
+      const { local, api, pdfDir, roots, workspaces } = sourceContext();
       for (const candidate of sourcePathCandidates(recorded, pdfDir, api, roots, workspaces)) {
         // Keep the query and fragment: some virtual file systems use them to select a version.
         const uri = local ? vscode.Uri.file(candidate) : document.uri.with({ path: candidate });
@@ -251,6 +314,22 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       }
       return undefined;
     };
+
+    // With a DVI build (pLaTeX, upLaTeX), TeX writes the SyncTeX file before dvipdfmx writes the PDF.
+    // A SyncTeX file clearly newer than the PDF and written moments ago most likely belongs to a
+    // build still in progress. Files copied without their timestamps can also be out of order, so
+    // the check only applies for a short time after the SyncTeX file changes. A modification time
+    // in the future means the file system's clock is ahead of this one; the age is then unknown,
+    // so the check is skipped instead of blocking until the clocks meet.
+    const buildInProgress = async (syncTexMtime: number): Promise<boolean> => {
+      const pdfMtime = await vscode.workspace.fs.stat(document.uri).then((stat) => stat.mtime, () => undefined);
+      const syncTexAge = Date.now() - syncTexMtime;
+      return pdfMtime !== undefined && syncTexMtime > pdfMtime + SYNCTEX_NEWER_TOLERANCE_MS &&
+        syncTexAge >= 0 && syncTexAge < BUILD_IN_PROGRESS_MS;
+    };
+    const showBuildInProgress = () => vscode.window.showInformationMessage(
+      'MuPDF Viewer: The SyncTeX data is newer than the PDF. Try again when the build has finished.'
+    );
 
     // Only the latest Ctrl+click opens a file, even if an earlier one finishes reading later.
     let syncRequest = 0;
@@ -282,20 +361,10 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
           );
           return;
         }
-        // With a DVI build (pLaTeX, upLaTeX), TeX writes the SyncTeX file before dvipdfmx writes
-        // the PDF. A SyncTeX file clearly newer than the PDF and written moments ago most likely
-        // belongs to a build still in progress. Files copied without their timestamps can also be
-        // out of order, so the check only applies for a short time after the SyncTeX file changes.
-        // A modification time in the future means the file system's clock is ahead of this one;
-        // the age is then unknown, so the check is skipped instead of blocking until the clocks meet.
-        const pdfMtime = await vscode.workspace.fs.stat(document.uri).then((stat) => stat.mtime, () => undefined);
+        const building = await buildInProgress(synced.mtime);
         if (!current()) return;
-        const syncTexAge = Date.now() - synced.mtime;
-        if (pdfMtime !== undefined && synced.mtime > pdfMtime + SYNCTEX_NEWER_TOLERANCE_MS &&
-            syncTexAge >= 0 && syncTexAge < BUILD_IN_PROGRESS_MS) {
-          vscode.window.showInformationMessage(
-            'MuPDF Viewer: The SyncTeX data is newer than the PDF. Try again when the build has finished.'
-          );
+        if (building) {
+          showBuildInProgress();
           return;
         }
         const location = syncTexLookup(synced.data, page, x, y, { cjk: msg.cjk === true });
@@ -337,6 +406,48 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         }
       }
     };
+
+    const syncTexForwardFor = async (file: vscode.Uri, line: number): Promise<ForwardResult> => {
+      if (disposed) return 'not-in-data';
+      // Sources are resolved on the PDF's own file system.
+      if (file.scheme !== document.uri.scheme || file.authority !== document.uri.authority) return 'not-in-data';
+      let synced: Awaited<ReturnType<typeof loadSyncTex>>;
+      try {
+        synced = await loadSyncTex();
+      } catch {
+        // Unreadable data (for example, a file still being copied) is treated as absent here,
+        // so that another open PDF can still answer.
+        return 'not-in-data';
+      }
+      if (!synced || disposed) return 'not-in-data';
+      const { local, api, toPath, pdfDir, roots, workspaces } = sourceContext();
+      const windows = local && process.platform === 'win32';
+      const same = (a: string, b: string) => windows ? a.toLowerCase() === b.toLowerCase() : a === b;
+      const tags = inputTagsForFile(synced.data, toPath(file), pdfDir, api, roots, workspaces, same);
+      if (tags.size === 0) return 'not-in-data';
+      if (await buildInProgress(synced.mtime)) {
+        showBuildInProgress();
+        return 'handled';
+      }
+      const rect = syncTexForward(synced.data, tags, line);
+      if (!rect) {
+        vscode.window.showInformationMessage('MuPDF Viewer: No position found in the PDF for this line.');
+        return 'handled';
+      }
+      if (disposed) return 'handled';
+      if (!webviewPanel.visible) webviewPanel.reveal(webviewPanel.viewColumn, true);
+      // The SyncTeX data belongs to the latest PDF version; the viewer waits for it if still loading.
+      await webview.postMessage({ type: 'syncTexForward', loadId, ...rect });
+      return 'handled';
+    };
+    const handle: ViewerHandle = { panel: webviewPanel, lastActive: ++this.activation, syncTexForward: syncTexForwardFor };
+    this.viewers.add(handle);
+    this.updateViewerContext();
+    const viewState = webviewPanel.onDidChangeViewState?.((e) => {
+      if (e.webviewPanel.active) handle.lastActive = ++this.activation;
+    });
+    if (viewState) disposables.push(viewState);
+    disposables.push({ dispose: () => { this.viewers.delete(handle); this.updateViewerContext(); } });
 
     const messageHandler = webview.onDidReceiveMessage(async (msg) => {
       if (disposed) return;

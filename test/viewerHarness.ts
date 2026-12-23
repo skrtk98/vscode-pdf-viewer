@@ -70,6 +70,10 @@ export function createViewer() {
     closest(selector: string): Element | null { return this.matches(selector) ? this : this.parent?.closest(selector) ?? null; }
     querySelectorAll(selector: string): Element[] { return this.children.flatMap(c => [...(c.matches(selector) ? [c] : []), ...c.querySelectorAll(selector)]); }
     querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
+    remove() {
+      if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+      this.parent = null;
+    }
     scrollIntoView() {} select() {} blur() {}
   }
   const elements = new Map<string, Element>();
@@ -156,7 +160,7 @@ export function createViewer() {
       for (const [id, callback] of [...idle]) { idle.delete(id); callback({ timeRemaining: () => 100 }); }
     },
     dispose() {
-      evaluate('if (statusTimer) clearTimeout(statusTimer); if (zoomDebounceTimer) clearTimeout(zoomDebounceTimer); stextCache.forEach(s => s.destroy()); doc?.destroy();');
+      evaluate('clearSyncTexMarker(); if (statusTimer) clearTimeout(statusTimer); if (zoomDebounceTimer) clearTimeout(zoomDebounceTimer); stextCache.forEach(s => s.destroy()); doc?.destroy();');
     },
   };
 }

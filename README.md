@@ -21,7 +21,7 @@ Large PDFs on a remote machine open quickly too: over Remote-SSH, the viewer str
 ## Highlights
 
 - **Automatic reload** — See updates when the open PDF changes on disk.
-- **Jump to the LaTeX source** — `Ctrl+Click` a spot in the PDF to open the source line that produced it (SyncTeX).
+- **Jump between the LaTeX source and the PDF** — `Ctrl+Click` a spot in the PDF to open the source line that produced it, or show the PDF position of a source line (SyncTeX).
 - **Mouse-centered zoom** — Zoom around the cursor with `Ctrl+Wheel` or `Right mouse button+Wheel`.
 - **Two view modes** — Switch between continuous scrolling and single-page reading.
 - **Fast remote loading** — Open large PDFs over Remote-SSH with a progress indicator.
@@ -89,6 +89,21 @@ The source opens in the editor group that already shows it, or beside the PDF.
 - The source is opened from the path recorded by TeX when that path is inside the workspace. Otherwise it is looked up in the PDF's folder and its parent folders up to the workspace folder, so PDFs compiled in a container or on another machine also work.
 - On PDFs without SyncTeX data, `Ctrl+Click` on a link follows the link.
 - Typst does not write SyncTeX data.
+
+### Show a source line in the PDF (SyncTeX)
+
+In a LaTeX source file, right-click and choose **Show Line in PDF (SyncTeX)**, or run **MuPDF Viewer: Show Line in PDF (SyncTeX)** from the Command Palette.
+The open PDF scrolls to where the line at the cursor was typeset and marks it briefly.
+
+- The PDF must already be open in MuPDF Viewer, and its SyncTeX data must include the source file. If several such PDFs are open, a visible one is used first.
+- A blank line uses the text just above it. A line that produced no output, such as a comment, uses the nearest line above it that did.
+- The command has no default keyboard shortcut. To add one, open **Preferences: Open Keyboard Shortcuts (JSON)** and add, for example:
+
+  ```json
+  { "key": "ctrl+alt+j", "command": "pdfViewer.syncTexForward", "when": "editorTextFocus && editorLangId == latex" }
+  ```
+
+  If you also use LaTeX Workshop, note that it uses `Ctrl+Alt+J` (`Cmd+Alt+J` on macOS) for its own forward search; choose another key, or the binding above replaces LaTeX Workshop's.
 
 ### Text selection and copy
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.0]
+
+Jump from a line of LaTeX source to the matching spot in the PDF.
+
+### Added
+- **Show Line in PDF (SyncTeX)** in the editor's context menu and the Command Palette scrolls the open PDF to where the line at the cursor was typeset and marks it briefly. It uses the same SyncTeX data and source lookup as `Ctrl+Click`, so PDFs compiled in a container or on another machine work too. When several open PDFs include the file, a visible one is used first. The command has no default keyboard shortcut; the README shows how to add one.
+
+---
+
 ## [1.1.1]
 
 Pages you rotate in the viewer stay rotated when the PDF is rebuilt.

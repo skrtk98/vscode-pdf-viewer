@@ -564,6 +564,7 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
     selectionEndIdx = -1;
     selectionPage = 0;
 
+    clearSyncTexMarker();
     doc = newDoc;
     totalPages = doc.countPages();
     // Keep rotations across reloads (the viewer shows one file), keyed by page
@@ -611,6 +612,11 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
       renderPage();
     }
     startThumbnails(data, password);
+    const target = pendingSyncTexTarget;
+    if (target && target.loadId === activeLoadId) {
+      pendingSyncTexTarget = null;
+      showSyncTexTarget(target);
+    }
     return 'opened';
 
   } catch (err) {
@@ -783,6 +789,7 @@ function stepScale(dir: 1 | -1): void {
  * @param newScale - The target scale value (clamped to [0.05, 64]).
  */
 function applyScale(newScale: number, skipFitDetect = false): void {
+  clearSyncTexMarker();
   scale = Math.max(0.05, Math.min(64,newScale));
   zoomInput.value = `${Math.round(scale * 100)}%`;
   if (!skipFitDetect) {
@@ -1475,6 +1482,97 @@ function syncTexPoint(pageIndex: number, point: { x: number; y: number }): { x: 
   }
 }
 
+/** A SyncTeX rectangle: one-based page, points from the top-left corner of the MediaBox. */
+interface SyncTexTarget { loadId: unknown; page: number; x: number; y: number; width: number; height: number }
+
+/** A forward-search target for a PDF version that has not been loaded yet. */
+let pendingSyncTexTarget: SyncTexTarget | null = null;
+let syncTexMarker: { element: HTMLElement; timer: ReturnType<typeof setTimeout> } | null = null;
+/** How long the forward-search marker stays visible. */
+const SYNCTEX_MARKER_MS = 2000;
+
+function clearSyncTexMarker(): void {
+  if (!syncTexMarker) return;
+  clearTimeout(syncTexMarker.timer);
+  syncTexMarker.element.remove();
+  syncTexMarker = null;
+}
+
+/**
+ * Convert a rectangle in SyncTeX space (points from the top-left corner of the MediaBox) to
+ * MuPDF page space, applying the page's /Rotate and CropBox. The inverse of {@link syncTexPoint}.
+ */
+function syncTexRectToPage(pageIndex: number, target: SyncTexTarget): MupdfTypes.Rect | null {
+  if (!doc || !mupdf) return null;
+  const page = doc.loadPage(pageIndex);
+  try {
+    const rect: MupdfTypes.Rect = [target.x, target.y, target.x + target.width, target.y + target.height];
+    if (!(page instanceof mupdf.PDFPage)) return rect;
+    const toPage = page.getTransform();
+    const media = mupdf.Rect.transform(page.getBounds('MediaBox'), mupdf.Matrix.invert(toPage));
+    const left = Math.min(media[0], media[2]);
+    const top = Math.max(media[1], media[3]);
+    // SyncTeX y grows downwards from the top of the MediaBox; PDF user space y grows upwards.
+    const user: MupdfTypes.Rect = [left + rect[0], top - rect[3], left + rect[2], top - rect[1]];
+    return mupdf.Rect.transform(user, toPage);
+  } finally {
+    page.destroy();
+  }
+}
+
+/**
+ * Show a forward-search target: go to its page, scroll it into view and mark it briefly.
+ * A target for a newer PDF version than the one shown waits until that version has loaded.
+ */
+function showSyncTexTarget(target: SyncTexTarget): void {
+  if (target.loadId !== activeLoadId) {
+    const newer = typeof target.loadId === 'number' && (typeof activeLoadId !== 'number' || target.loadId > activeLoadId);
+    if (newer) pendingSyncTexTarget = target;
+    return;
+  }
+  if (!doc || !mupdf) {
+    // The version is waiting for its password.
+    pendingSyncTexTarget = target;
+    return;
+  }
+  const { page, x, y, width, height } = target;
+  if (!Number.isInteger(page) || page < 1 || page > totalPages ||
+      ![x, y, width, height].every(Number.isFinite)) return;
+  const pageIndex = page - 1;
+  const rect = syncTexRectToPage(pageIndex, target);
+  if (!rect) return;
+  clearSyncTexMarker();
+  goToPage(pageIndex);
+
+  const host = viewMode === 'scroll'
+    ? scrollContainer.querySelector<HTMLElement>(`[data-page="${pageIndex}"]`)
+    : canvasWrapper;
+  if (!host) return;
+  const loaded = doc.loadPage(pageIndex);
+  const bounds = loaded.getBounds();
+  loaded.destroy();
+  // CSS pixels within the displayed page, including the viewer's rotation.
+  const css = mupdf.Rect.transform(rect, createPageTransform(mupdf, bounds, scale, getRotation(pageIndex)).matrix);
+  const pad = 2;
+  const minSize = 8;
+  let left = Math.min(css[0], css[2]) - pad;
+  let top = Math.min(css[1], css[3]) - pad;
+  let w = Math.abs(css[2] - css[0]) + 2 * pad;
+  let h = Math.abs(css[3] - css[1]) + 2 * pad;
+  if (w < minSize) { left -= (minSize - w) / 2; w = minSize; }
+  if (h < minSize) { top -= (minSize - h) / 2; h = minSize; }
+
+  const marker = document.createElement('div');
+  marker.className = 'synctex-marker';
+  marker.style.left = `${left}px`;
+  marker.style.top = `${top}px`;
+  marker.style.width = `${w}px`;
+  marker.style.height = `${h}px`;
+  host.appendChild(marker);
+  marker.scrollIntoView({ block: 'center', inline: 'nearest' });
+  syncTexMarker = { element: marker, timer: setTimeout(clearSyncTexMarker, SYNCTEX_MARKER_MS) };
+}
+
 /**
  * Initialise (or reinitialise) the thumbnail worker and sidebar panel.
  *
@@ -1699,6 +1797,7 @@ zoomInput.addEventListener('focus', () => {
 });
 
 document.getElementById('btn-rotate')!.addEventListener('click', () => {
+  clearSyncTexMarker();
   pageRotations.set(currentPage, (getRotation() + 90) % 360);
   pageDimensionsCache.delete(currentPage);
   stextCache.get(currentPage)?.destroy();
@@ -1796,6 +1895,7 @@ canvasContainer.addEventListener('scroll', () => {
  */
 function setViewMode(mode: ViewMode): void {
   if (viewMode === mode) return;
+  clearSyncTexMarker();
   viewMode = mode;
   if (mode === 'scroll') {
     canvasWrapper.style.display = 'none';
@@ -2249,6 +2349,10 @@ window.addEventListener('message', (event) => {
     if (!click || click.token !== msg.token) return;
     pendingLinkClick = null;
     if (click.doc === doc) followLinkAt(click.pageIndex, click.point);
+    return;
+  }
+  if (msg.type === 'syncTexForward') {
+    showSyncTexTarget(msg as SyncTexTarget);
     return;
   }
   if (msg.type === 'password' && pendingPassword && pendingPassword.loadId === msg.loadId) {

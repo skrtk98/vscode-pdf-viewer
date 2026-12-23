@@ -1,13 +1,14 @@
 # SyncTeX notes
 
-Background for the inverse search (Ctrl+click in the PDF opens the LaTeX source) added in 1.1.0.
+Background for the inverse search (Ctrl+click in the PDF opens the LaTeX source) added in 1.1.0, and the forward search (from a source line to the PDF) added in 1.2.0.
 The comments in [`src/synctex.ts`](../src/synctex.ts) describe the file format and the lookup rules; this file records why the rules look that way, what was checked, and what does not work.
 
 ## Where the code is
 
 - `src/viewer.ts`: `handlePageClick` sends `syncTexInverse` to the extension host. `syncTexPoint` converts MuPDF page coordinates to points from the top-left of the MediaBox by inverting the page transform, so `/Rotate` and CropBox are handled.
 - `src/PdfEditorProvider.ts`: `syncTexInverse` loads and caches the SyncTeX file, checks that it matches the PDF, finds the source file, and opens it.
-- `src/synctex.ts`: parsing, lookup, and the order in which source paths are tried. It does not depend on VS Code.
+- `src/synctex.ts`: parsing, lookup in both directions, and the order in which source paths are tried. It does not depend on VS Code.
+- Forward search: the command `pdfViewer.syncTexForward` calls `PdfEditorProvider.syncTexForward`, which asks each open viewer in turn. A viewer whose SyncTeX data includes the file (`inputTagsForFile`) finds the rectangle with `syncTexForward` and sends `syncTexForward` to the webview. There `showSyncTexTarget` converts the rectangle with `syncTexRectToPage`, the inverse of `syncTexPoint`, and draws a marker that disappears after 2 seconds.
 
 ## Why the lookup differs from `synctex edit`
 
@@ -51,6 +52,8 @@ In a real VS Code window on Linux ([how](ui-check.md)), these worked with 1.1.0:
 - the message between `uplatex` and `dvipdfmx`
 - pages with `/Rotate 90` or a CropBox, with and without the viewer's rotate button
 
+Forward search was checked the same way in 1.2.0: lines of the main file on both pages, a page rotated with the viewer's button, the editor context menu, and the Command Palette while the PDF has focus.
+
 Not checked in a real window: macOS (`Cmd+click`) and Windows.
 
 ## Test fixtures
@@ -71,5 +74,34 @@ Delete the `.aux`, `.log` and `.dvi` files afterwards.
 
 ## Forward search
 
-Jumping from the source to the PDF is planned in [issue #1](https://github.com/skrtk98/vscode-pdf-viewer/issues/1).
+### Which typeset line
+
+Forward search returns one typeset line: the first line box, in page order, that directly holds a kern, glue, math or current-point record of the source line.
+Every line box of a paragraph also holds a current-point record with the line where TeX finished the paragraph, usually the blank line after it (`x1,7` at the start of each line in `test/fixtures/synctex`).
+Those records are ignored unless nothing else matches, and a line that only has them maps to the paragraph's last typeset line.
+
+A source line without records (a comment, `\input`, or a pLaTeX continuation line) uses the nearest earlier line with records.
+The command also moves from a blank cursor line to the text up to three lines above, as inverse search does.
+
+### Matching the source file
+
+A recorded input matches the editor's file when one of its `sourcePathCandidates` is that file, so the same directories are searched as for inverse search.
+The file must be on the same file system (URI scheme and authority) as the PDF.
+
+### Choosing the PDF and the version
+
+Visible viewers are tried first, then the most recently active.
+The first one whose SyncTeX data includes the file answers, even if it finds no position.
+A viewer that is not visible is revealed without taking focus.
+
+The host sends the load ID of the latest PDF version with the rectangle.
+If the webview is still loading that version, it keeps the rectangle and shows it when the load finishes, so a position from new SyncTeX data is not drawn on the old PDF.
+The "SyncTeX newer than the PDF" check applies as for inverse search.
+
+### Keyboard shortcut
+
+There is no default shortcut. LaTeX Workshop binds `Ctrl+Alt+J` (`Cmd+Alt+J` on macOS) to its own forward search in LaTeX files. When several bindings match a key, VS Code runs only one of them, so a second default binding for the same key would leave one command unreachable without the user choosing which. A binding in the user's `keybindings.json` takes precedence over both, which is what the README suggests.
+
+### Not done
+
 Build integration and Typst support were considered and left out: build tools already cover the first, and Typst does not write SyncTeX files.

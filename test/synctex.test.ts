@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import mupdf from 'mupdf';
-import { parseSyncTex, syncTexLookup, sourcePathCandidates } from '../src/synctex';
+import { parseSyncTex, syncTexLookup, syncTexForward, sourcePathCandidates } from '../src/synctex';
 
 // test/fixtures/synctex/main.pdf was built with `pdflatex -synctex=1 main.tex` (TeX Live 2022) in /work.
 // test/fixtures/synctex-ja/main.pdf was built with `uplatex -synctex=1` and dvipdfmx.
@@ -234,5 +234,87 @@ describe('parseSyncTex robustness', () => {
     const parsed = parseSyncTex(lines.join('\n'));
     expect(syncTexLookup(parsed, 1, 1 * parsed.scale, 1000 * parsed.scale)).toEqual({ file: 'a.tex', line: 7 });
     expect(performance.now() - started).toBeLessThan(2000);
+  });
+});
+
+/** Text whose characters have their centre inside the rectangle found for a source line. */
+function forwardText(line: number, file = 'main.tex', dir = fixture) {
+  const synctex = load(dir);
+  const tags = new Set([...synctex.inputs].filter(([, p]) => p.endsWith(`/./${file}`)).map(([tag]) => tag));
+  const rect = syncTexForward(synctex, tags, line);
+  if (!rect) return undefined;
+  const doc = mupdf.Document.openDocument(readFileSync(`${dir}/main.pdf`), 'application/pdf');
+  try {
+    const page = doc.loadPage(rect.page - 1);
+    const text = JSON.parse(page.toStructuredText().asJSON()) as
+      { blocks: { lines?: { text: string; bbox: { x: number; y: number; w: number; h: number } }[] }[] };
+    page.destroy();
+    const inside = text.blocks.flatMap(b => b.lines ?? []).filter(l => {
+      const cx = l.bbox.x + l.bbox.w / 2, cy = l.bbox.y + l.bbox.h / 2;
+      return cy >= rect.y && cy <= rect.y + rect.height && l.bbox.x < rect.x + rect.width && l.bbox.x + l.bbox.w > rect.x && cx >= 0;
+    });
+    return { page: rect.page, text: inside.map(l => l.text).join(' ') };
+  } finally {
+    doc.destroy();
+  }
+}
+
+describe('syncTexForward', () => {
+  it('finds the typeset line of a source line', () => {
+    expect(forwardText(4)).toEqual({ page: 1, text: expect.stringContaining('This is the first paragraph') });
+    expect(forwardText(8)).toEqual({ page: 1, text: expect.stringContaining('A second paragraph starts here.') });
+    expect(forwardText(14)).toEqual({ page: 2, text: expect.stringContaining('Text on the second page.') });
+  });
+
+  it('finds a source line that starts in the middle of a typeset line', () => {
+    expect(forwardText(5)?.text).toContain('span more');
+    expect(forwardText(6)?.text).toContain('ends up somewhere');
+  });
+
+  it('finds lines of an included file through its own input tag', () => {
+    expect(forwardText(2, 'chapters/part.tex')).toEqual({ page: 1, text: expect.stringContaining('This sentence lives in an included file.') });
+  });
+
+  it('uses the nearest earlier line with records for a line without any', () => {
+    // pLaTeX and upLaTeX do not record line 6 of synctex-ja, which continues the paragraph.
+    const ja = load('test/fixtures/synctex-ja');
+    const tags = new Set([1]);
+    expect(ja.inputs.get(1)).toBe('/work/./main.tex');
+    expect(syncTexForward(ja, tags, 6)).toEqual(syncTexForward(ja, tags, 5));
+    // \input on line 12 has no records of its own.
+    expect(syncTexForward(data, new Set([1]), 12)).toEqual(syncTexForward(data, new Set([1]), 11));
+    // Lines before the first record use the first one after them.
+    expect(forwardText(1)?.text).toContain('Introduction');
+  });
+
+  it('maps the blank line that ends a paragraph to its last typeset line', () => {
+    expect(forwardText(7)?.text).toContain('in the middle of a typeset line.');
+    expect(forwardText(7)?.text).not.toContain('ends up somewhere');
+  });
+
+  it('finds Japanese text, including continuation lines that pLaTeX does not record', () => {
+    const ja = 'test/fixtures/synctex-ja';
+    expect(forwardText(4, 'main.tex', ja)?.text).toContain('これは日本語の段落です');
+    expect(forwardText(8, 'main.tex', ja)?.text).toContain('別の段落はここから始まります');
+  });
+
+  it('returns nothing for a file that is not in the SyncTeX data', () => {
+    expect(syncTexForward(data, new Set(), 4)).toBeUndefined();
+    expect(syncTexForward(data, new Set([999]), 4)).toBeUndefined();
+  });
+
+  it('applies the unit, magnification and offsets to the rectangle', () => {
+    const text = [
+      'SyncTeX Version:1', 'Input:1:a.tex', 'Output:pdf', 'Magnification:2000', 'Unit:2',
+      'X Offset:0', 'Y Offset:0', 'Content:', '{1',
+      '(1,5:1000,3000:100000,500,100', 'k1,5:20000,3000:10000', ')', '}1', '',
+    ].join('\n');
+    const rect = syncTexForward(parseSyncTex(text), new Set([1]), 5)!;
+    const unit = 4 / 65781.76;
+    expect(rect.page).toBe(1);
+    expect(rect.x).toBeCloseTo(1000 * unit);
+    expect(rect.y).toBeCloseTo(2500 * unit);
+    expect(rect.width).toBeCloseTo(100000 * unit);
+    expect(rect.height).toBeCloseTo(600 * unit);
   });
 });
