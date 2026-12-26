@@ -145,7 +145,12 @@ Open VSX を利用する環境では、[Open VSX Registry](https://open-vsx.org/
 PDF を開くと閲覧を開始できます。
 別の拡張機能で開く場合は、エディタのタブを右クリックし、**エディターを開くアプリケーションの選択…**（Reopen Editor With…）から **MuPDF Viewer** を選択します。
 
-ほかの PDF 拡張機能を入れたまま、常に MuPDF Viewer で開くには、`settings.json` に次の設定を追加します。
+VS Code 1.149 以降には、組み込みの **PDF Preview** があります。
+PDF は引き続き MuPDF Viewer で開きますが、最初に PDF を開いたときに「There are multiple default editors available for the resource.」という通知が出ることがあります。
+**Keep MuPDF Viewer** を選ぶか通知を閉じると、以後は表示されません。
+特定のファイルだけ組み込みのプレビューで開くには、**エディターを開くアプリケーションの選択…** から **PDF Preview** を選択します。
+
+ほかの PDF 拡張機能を入れたままでも常に MuPDF Viewer で開き、この通知も出さないようにするには、`settings.json` に次の設定を追加します。
 
 ```json
 "workbench.editorAssociations": {

@@ -144,7 +144,9 @@ For clients that use Open VSX, install from the [Open VSX Registry](https://open
 Open a PDF to start reading.
 If another extension opens it, right-click the editor tab, choose **Reopen Editor With…**, and select **MuPDF Viewer**.
 
-To always open PDFs with MuPDF Viewer when another PDF extension is installed, add this to your `settings.json`:
+VS Code 1.149 and later include a built-in **PDF Preview**. MuPDF Viewer still opens PDFs by default, but the first time you open one, VS Code may report that "There are multiple default editors available for the resource." Choose **Keep MuPDF Viewer** or close the notification; VS Code then stops asking. To use the built-in preview for a single file, choose **Reopen Editor With…** and select **PDF Preview**.
+
+To always open PDFs with MuPDF Viewer, even when another PDF extension is installed, and to skip that question, add this to your `settings.json`:
 
 ```json
 "workbench.editorAssociations": {
