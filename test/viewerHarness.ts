@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
-import ts from 'typescript';
+import { transformSync } from 'esbuild';
 import mupdf from 'mupdf';
 import { renderTile } from '../src/raster';
 
@@ -135,7 +135,7 @@ export function createViewer() {
   const coords = readFileSync('src/coords.ts', 'utf8').replace(/^export /gm, '');
   let viewer = readFileSync('src/viewer.ts', 'utf8').replace(/^import .*;\n/gm, '');
   viewer = viewer.slice(0, viewer.lastIndexOf('(async () => {'));
-  runInContext(ts.transpile(coords + '\n' + viewer, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }), context);
+  runInContext(transformSync(coords + '\n' + viewer, { loader: 'ts', target: 'es2022' }).code, context);
   const evaluate = (code: string): any => runInContext(code, context);
   evaluate('mupdf = engine;');
   const statusEl = element('status');

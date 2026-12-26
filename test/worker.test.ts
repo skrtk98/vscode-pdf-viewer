@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
-import ts from 'typescript';
+import { transformSync } from 'esbuild';
 import mupdf from 'mupdf';
 
 function encryptedPdf() {
@@ -29,7 +29,7 @@ async function runWorker(password?: string) {
   const source = readFileSync('src/worker.ts', 'utf8')
     .replace(/^import .*;\n/gm, '')
     .replace('await import(/* @vite-ignore */ mupdfUri)', 'await Promise.resolve(engine)');
-  runInContext(ts.transpile(source, { target: ts.ScriptTarget.ES2022 }), context);
+  runInContext(transformSync(source, { loader: 'ts', target: 'es2022' }).code, context);
   await receive!({ data: { type: 'init', mupdfUri: '', wasmUri: '', data: encryptedPdf(), password } });
   if (messages.some(m => m.type === 'ready')) await receive!({ data: { type: 'render', page: 0 } });
   runInContext('doc?.destroy();', context);
