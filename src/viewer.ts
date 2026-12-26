@@ -1,6 +1,9 @@
 import type * as MupdfTypes from 'mupdf';
 import { renderTile } from './raster';
 import { createPageTransform, tileTransform, transformPoint, canvasPointToPage, PageTransform, Matrix, buildOutlineTree, OutlineNode } from './coords';
+import { CharInfo, findClosestChar, computeSelectionQuads, extractSelectedText, expandWordAtChar } from './textSelection';
+import { toBytes, fetchPdf } from './pdfFetch';
+import { showContextMenu } from './contextMenu';
 
 declare global {
   interface Window {
@@ -33,21 +36,6 @@ let thumbnailGeneration = 0;
 let renderScale = 1.0;
 let singleTransform: PageTransform | null = null;
 const scrollTransforms = new Map<number, PageTransform>();
-
-/**
- * A single character extracted from a MuPDF structured-text walk,
- * positioned in MuPDF page space.
- */
-interface CharInfo {
-  /** Eight-value quad `[ulX, ulY, urX, urY, llX, llY, lrX, lrY]` in MuPDF page coordinates. */
-  quad: [number, number, number, number, number, number, number, number];
-  /** The Unicode character at this position. */
-  c: string;
-  /** Zero-based index of the text block that contains this character. */
-  blockIdx: number;
-  /** Zero-based index of the line within its block. */
-  lineIdx: number;
-}
 
 let selectionPageChars: CharInfo[] = [];
 let selectionStartIdx = -1;
@@ -134,89 +122,6 @@ function buildCharList(pageIndex: number): CharInfo[] {
     endTextBlock() { bi++; },
   });
   return chars;
-}
-
-/**
- * Find the index of the character whose centroid is nearest to a MuPDF page point.
- *
- * Uses squared Euclidean distance so no `Math.sqrt` is needed.
- *
- * @param chars - Character list produced by {@link buildCharList}.
- * @param devX - X position in MuPDF page coordinates.
- * @param devY - Y position in MuPDF page coordinates.
- * @returns Index into `chars`, or `-1` if the array is empty.
- */
-function findClosestChar(chars: CharInfo[], devX: number, devY: number): number {
-  let best = -1, bestDist = Infinity;
-  for (let i = 0; i < chars.length; i++) {
-    const q = chars[i].quad;
-    const mx = (q[0] + q[2] + q[4] + q[6]) / 4;
-    const my = (q[1] + q[3] + q[5] + q[7]) / 4;
-    const d = (mx - devX) ** 2 + (my - devY) ** 2;
-    if (d < bestDist) { bestDist = d; best = i; }
-  }
-  return best;
-}
-
-/**
- * Compute merged highlight quads for the current selection range.
- *
- * Characters on the same block+line are merged into a single spanning quad
- * so the highlight appears as one rectangle per line rather than per glyph.
- *
- * @param chars - Character list produced by {@link buildCharList}.
- * @param startIdx - Index of the selection anchor character.
- * @param endIdx - Index of the selection focus character.
- * @returns Array of eight-value quad arrays in MuPDF page coordinates.
- */
-function computeSelectionQuads(chars: CharInfo[], startIdx: number, endIdx: number): number[][] {
-  const [lo, hi] = startIdx <= endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
-  const selected = chars.slice(lo, hi + 1);
-  if (!selected.length) return [];
-  const lines = new Map<string, CharInfo[]>();
-  for (const ch of selected) {
-    const key = `${ch.blockIdx}-${ch.lineIdx}`;
-    if (!lines.has(key)) lines.set(key, []);
-    lines.get(key)!.push(ch);
-  }
-  const quads: number[][] = [];
-  for (const group of lines.values()) {
-    const f = group[0].quad, l = group[group.length - 1].quad;
-    quads.push([f[0], f[1], l[2], l[3], f[4], f[5], l[6], l[7]]);
-  }
-  return quads;
-}
-
-/**
- * Concatenate the characters in a selection range into a plain string.
- *
- * @param chars - Character list produced by {@link buildCharList}.
- * @param startIdx - Index of the selection anchor character.
- * @param endIdx - Index of the selection focus character.
- * @returns The selected text.
- */
-function extractSelectedText(chars: CharInfo[], startIdx: number, endIdx: number): string {
-  const [lo, hi] = startIdx <= endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
-  return chars.slice(lo, hi + 1).map(ch => ch.c).join('');
-}
-
-/**
- * Expand a character index outward to word boundaries on the same line.
- *
- * A "word" is a contiguous run of non-whitespace characters within the same
- * block and line.  Expansion does not cross line or block boundaries.
- *
- * @param chars - Character list produced by {@link buildCharList}.
- * @param idx - The seed character index.
- * @returns `[lo, hi]` indices of the word, or `[-1, -1]` if `idx` is invalid.
- */
-function expandWordAtChar(chars: CharInfo[], idx: number): [number, number] {
-  if (idx < 0 || idx >= chars.length) return [-1, -1];
-  const { blockIdx, lineIdx } = chars[idx];
-  let lo = idx, hi = idx;
-  while (lo > 0 && chars[lo - 1].blockIdx === blockIdx && chars[lo - 1].lineIdx === lineIdx && !/\s/.test(chars[lo - 1].c)) lo--;
-  while (hi < chars.length - 1 && chars[hi + 1].blockIdx === blockIdx && chars[hi + 1].lineIdx === lineIdx && !/\s/.test(chars[hi + 1].c)) hi++;
-  return [lo, hi];
 }
 
 const canvas = document.getElementById('pdf-canvas') as HTMLCanvasElement;
@@ -1232,52 +1137,6 @@ async function copyPngToClipboard(pngBytes: Uint8Array): Promise<void> {
   }
 }
 
-const ctxMenu = document.createElement('div');
-ctxMenu.id = 'ctx-menu';
-ctxMenu.style.display = 'none';
-document.body.appendChild(ctxMenu);
-
-/**
- * Show a custom context menu at the given viewport position.
- *
- * The menu is repositioned if it would overflow the viewport edges.
- * A `mousedown` on any item fires its action and hides the menu.
- *
- * @param x - Viewport X position for the menu's top-left corner.
- * @param y - Viewport Y position for the menu's top-left corner.
- * @param items - Menu items, each with a `label` and an `action` callback.
- */
-function showContextMenu(x: number, y: number, items: { label: string; action: () => void }[]): void {
-  ctxMenu.innerHTML = '';
-  for (const item of items) {
-    const el = document.createElement('div');
-    el.className = 'ctx-menu-item';
-    el.textContent = item.label;
-    el.addEventListener('mousedown', (e) => {
-      e.stopPropagation();
-      hideContextMenu();
-      item.action();
-    });
-    ctxMenu.appendChild(el);
-  }
-  ctxMenu.style.display = 'block';
-  ctxMenu.style.left = `${x}px`;
-  ctxMenu.style.top  = `${y}px`;
-  requestAnimationFrame(() => {
-    const r = ctxMenu.getBoundingClientRect();
-    if (r.right  > window.innerWidth)  ctxMenu.style.left = `${x - r.width}px`;
-    if (r.bottom > window.innerHeight) ctxMenu.style.top  = `${y - r.height}px`;
-  });
-}
-
-/** Hide the custom context menu. */
-function hideContextMenu(): void {
-  ctxMenu.style.display = 'none';
-}
-
-document.addEventListener('mousedown', () => hideContextMenu());
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideContextMenu(); });
-
 /**
  * Handle a right-click on a page canvas.
  *
@@ -2208,92 +2067,6 @@ let loadGeneration = 0;
 let loadAbort: AbortController | null = null;
 
 /**
- * Normalize PDF bytes posted by the host, which may arrive as a typed array
- * or, depending on the transport, as a plain array or object of numbers.
- *
- * @param raw - The `data` field of a `load` message.
- * @returns The bytes as a `Uint8Array`.
- */
-function toBytes(raw: any): Uint8Array {
-  if (raw instanceof Uint8Array) return raw;
-  if (Array.isArray(raw)) return new Uint8Array(raw);
-  if (raw && raw.type === 'Buffer' && Array.isArray(raw.data)) return new Uint8Array(raw.data as number[]);
-  return new Uint8Array(Object.values(raw as Record<string, number>));
-}
-
-/**
- * Format a byte count in megabytes for progress messages.
- *
- * @param bytes - Number of bytes.
- * @returns For example `"23.4 MB"`.
- */
-function formatMegabytes(bytes: number): string {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/**
- * Stream the PDF from its webview URL, reporting progress in the status bar.
- *
- * @param url - Webview resource URL of the PDF.
- * @param signal - Aborts the download when a newer load supersedes it.
- * @returns The complete file contents.
- */
-async function fetchPdf(url: string, signal: AbortSignal): Promise<Uint8Array> {
-  // VS Code's webview service worker caches plain GETs, validated only by size
-  // and mtime, but streams range requests straight from disk without caching.
-  const response = await fetch(url, { cache: 'no-store', headers: { Range: 'bytes=0-' }, signal });
-  if (response.status !== 200 && response.status !== 206) throw new Error(`HTTP ${response.status}`);
-  const contentRange = response.headers.get('Content-Range');
-  if (response.status === 206 && !contentRange?.startsWith('bytes 0-')) throw new Error(`Unexpected range ${contentRange}`);
-  const total = Number(contentRange?.match(/\/(\d+)$/)?.[1] ?? response.headers.get('Content-Length')) || 0;
-  if (!response.body) return new Uint8Array(await response.arrayBuffer());
-
-  const reader = response.body.getReader();
-  // Write into one buffer when the size is known, avoiding a second full copy.
-  const buffer = total ? new Uint8Array(total) : null;
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  let lastReport = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      // A newer load may have started while this read was pending; it owns the status now.
-      signal.throwIfAborted();
-      if (done) break;
-      if (buffer) {
-        if (received + value.byteLength > total) throw new Error('Response is longer than its declared size');
-        buffer.set(value, received);
-      } else {
-        chunks.push(value);
-      }
-      received += value.byteLength;
-      const now = Date.now();
-      if (now - lastReport >= 100) {
-        lastReport = now;
-        showProgress(total
-          ? `Loading PDF… ${formatMegabytes(received)} / ${formatMegabytes(total)}`
-          : `Loading PDF… ${formatMegabytes(received)}`, total ? received / total : null);
-      }
-    }
-  } catch (err) {
-    // Stop the transfer instead of leaving the rest of the file streaming in.
-    reader.cancel().catch(() => {});
-    throw err;
-  }
-  if (buffer) {
-    if (received !== total) throw new Error(`Received ${received} of ${total} bytes`);
-    return buffer;
-  }
-  const data = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    data.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return data;
-}
-
-/**
  * Handle a `load` message: obtain the bytes from `data` or by fetching `url`,
  * then open the document.  A failed fetch asks the host to send the bytes.
  *
@@ -2317,7 +2090,7 @@ async function handleLoad(msg: any): Promise<void> {
     const abort = new AbortController();
     loadAbort = abort;
     try {
-      data = await fetchPdf(msg.url, abort.signal);
+      data = await fetchPdf(msg.url, abort.signal, showProgress);
     } catch (err) {
       if (generation !== loadGeneration) return;
       hideProgress();

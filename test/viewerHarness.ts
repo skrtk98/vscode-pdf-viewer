@@ -132,10 +132,13 @@ export function createViewer() {
     },
     engine: mupdf, renderTile,
   });
-  const coords = readFileSync('src/coords.ts', 'utf8').replace(/^export /gm, '');
+  // The modules viewer.ts imports, in dependency order, run as one script so tests can reach its globals.
+  const modules = ['coords', 'textSelection', 'pdfFetch', 'contextMenu']
+    .map(name => readFileSync(`src/${name}.ts`, 'utf8').replace(/^import .*;\n/gm, '').replace(/^export /gm, ''))
+    .join('\n');
   let viewer = readFileSync('src/viewer.ts', 'utf8').replace(/^import .*;\n/gm, '');
   viewer = viewer.slice(0, viewer.lastIndexOf('(async () => {'));
-  runInContext(transformSync(coords + '\n' + viewer, { loader: 'ts', target: 'es2022' }).code, context);
+  runInContext(transformSync(modules + '\n' + viewer, { loader: 'ts', target: 'es2022' }).code, context);
   const evaluate = (code: string): any => runInContext(code, context);
   evaluate('mupdf = engine;');
   const statusEl = element('status');
