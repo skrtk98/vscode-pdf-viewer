@@ -641,6 +641,39 @@ describe('SyncTeX forward search', () => {
     const scale = viewer.evaluate('scale');
     expect(px(marker.style.width)).toBeCloseTo(10 * scale + 4);
     expect(px(marker.style.height)).toBeCloseTo(200 * scale + 4);
+    // Turned a quarter clockwise, the top edge (y = 100..110 from the top) is now on the right.
+    const height = viewer.evaluate('doc.loadPage(1).getBounds()[3]');
+    expect(px(marker.style.left)).toBeCloseTo((height - 110) * scale - 2);
+    expect(px(marker.style.top)).toBeCloseTo(72 * scale - 2);
+  });
+
+  it('places a rectangle on a page with /Rotate and a CropBox', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.load('with-links', { loadId: 0 });
+    viewer.evaluate(`{ const o = doc.loadPage(0).getObject(); const box = (v) => { const a = doc.newArray(); for (const n of v) a.push(n); return a; };
+      o.put('MediaBox', box([0, 0, 612, 792])); o.put('CropBox', box([50, 60, 560, 760])); o.put('Rotate', 90); }
+      pageDimensionsCache.clear(); renderPage();`);
+    await send(target({ page: 1, x: 100, y: 92, width: 20, height: 10 }));
+    // In PDF space the rectangle is x 100..120, y 690..700. The CropBox moves the origin to
+    // (50, 60), and /Rotate 90 turns the 510 x 700 page clockwise: (x, y) -> (y - 60, x - 50).
+    const [marker] = markers(viewer.element('canvas-wrapper'));
+    const scale = viewer.evaluate('scale');
+    expect(px(marker.style.left)).toBeCloseTo(630 * scale - 2);
+    expect(px(marker.style.top)).toBeCloseTo(50 * scale - 2);
+    expect(px(marker.style.width)).toBeCloseTo(10 * scale + 4);
+    expect(px(marker.style.height)).toBeCloseTo(20 * scale + 4);
+  });
+
+  it('removes the marker when another page is shown in single-page mode', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 0 });
+    await send(target());
+    viewer.evaluate('goToPage(1); renderPage();');
+    expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(1);
+    viewer.evaluate('goToPage(2);');
+    expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(0);
   });
 
   it('converts from the MediaBox with the page /Rotate and CropBox, as the inverse of Ctrl+click', async () => {
@@ -665,6 +698,17 @@ describe('SyncTeX forward search', () => {
     await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 1 });
     expect(viewer.evaluate('currentPage')).toBe(1);
     expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(1);
+  });
+
+  it('drops a waiting position when a newer request starts', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`viewMode = 'single';`);
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 0 });
+    await send(target({ loadId: 1 }));
+    await send({ type: 'syncTexForwardCancel' });
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/multi-page.pdf')), { loadId: 1 });
+    expect(viewer.evaluate('currentPage')).toBe(0);
+    expect(markers(viewer.element('canvas-wrapper'))).toHaveLength(0);
   });
 
   it('ignores targets for an older version and pages that do not exist', async () => {

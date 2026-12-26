@@ -78,14 +78,18 @@ Delete the `.aux`, `.log` and `.dvi` files afterwards.
 
 Forward search returns one typeset line: the first line box, in page order, that directly holds a kern, glue, math or current-point record of the source line.
 Every line box of a paragraph also holds a current-point record with the line where TeX finished the paragraph, usually the blank line after it (`x1,7` at the start of each line in `test/fixtures/synctex`).
-Those records are ignored unless nothing else matches, and a line that only has them maps to the paragraph's last typeset line.
+Those records are ignored unless nothing else matches on any page, and a line that only has them maps to the paragraph's last typeset line, which can be on a later page than its first.
 
 A source line without records (a comment, `\input`, or a pLaTeX continuation line) uses the nearest earlier line with records.
 The command also moves from a blank cursor line to the text up to three lines above, as inverse search does.
 
 ### Matching the source file
 
-A recorded input matches the editor's file when one of its `sourcePathCandidates` is that file, so the same directories are searched as for inverse search.
+A recorded input matches the editor's file when its first `sourcePathCandidates` entry that exists is that file: the file inverse search would open.
+A file of the same name in a later candidate directory, such as a copy in the output directory, does not match.
+Inputs outside the project (the files of the TeX distribution) are looked up only when they have the same file name; inputs in the project are always looked up, since one can be a link with another name.
+For local files the paths are compared after resolving symbolic links, so a source opened through a link still matches.
+A project folder opened through a link, whose files TeX recorded by their real path under another name, is not matched: those inputs look outside the project and are only checked by name.
 The file must be on the same file system (URI scheme and authority) as the PDF.
 
 ### Choosing the PDF and the version
@@ -94,7 +98,9 @@ Visible viewers are tried first, then the most recently active.
 The first one whose SyncTeX data includes the file answers, even if it finds no position.
 A viewer that is not visible is revealed without taking focus.
 
-The host sends the load ID of the latest PDF version with the rectangle.
+The host sends the load ID of the PDF version that was current when it read the SyncTeX data.
+If the PDF changes while the files are read, the lookup starts again with the new data, up to three times; after that it gives up without a message.
+Only the latest request is shown: a request that finishes after a newer one does nothing, and a new request tells every viewer to drop a position still waiting for a PDF version to load.
 If the webview is still loading that version, it keeps the rectangle and shows it when the load finishes, so a position from new SyncTeX data is not drawn on the old PDF.
 The "SyncTeX newer than the PDF" check applies as for inverse search.
 

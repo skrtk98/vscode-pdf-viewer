@@ -382,16 +382,22 @@ export function syncTexForward(data: SyncTexData, tags: ReadonlySet<number>, lin
   const boxRect = (page: number, box: SyncBox) => rect(page, box.x, box.y - box.height, box.width, box.height + box.depth);
   const above = (a: SyncBox, b: SyncBox) => a.y - a.height - (b.y - b.height) || a.x - b.x;
 
+  // Records with the line box's own line mark where TeX finished the paragraph (often the blank
+  // line after it) and appear in every line of the paragraph, so they only count when no line has
+  // another match; the paragraph's last typeset line, which can be on a later page, is then the
+  // best place.
+  const own = (box: SyncBox, node: SyncNode) => node.tag === box.tag && node.line === box.line;
+  for (const number of pages) {
+    const lines = data.pages.get(number)!.boxes
+      .filter(box => box.nodes.some(node => matches(node) && !own(box, node))).sort(above);
+    if (lines.length > 0) return boxRect(number, lines[0]);
+  }
+  for (const number of [...pages].reverse()) {
+    const ends = data.pages.get(number)!.boxes.filter(box => box.nodes.some(matches)).sort(above);
+    if (ends.length > 0) return boxRect(number, ends[ends.length - 1]);
+  }
   for (const number of pages) {
     const sheet = data.pages.get(number)!;
-    // Records with the line box's own line mark where TeX finished the paragraph (often the blank
-    // line after it) and appear in every line of the paragraph, so they only count when the line
-    // has no other match; the paragraph's last typeset line is then the best place.
-    const own = (box: SyncBox, node: SyncNode) => node.tag === box.tag && node.line === box.line;
-    const lines = sheet.boxes.filter(box => box.nodes.some(node => matches(node) && !own(box, node))).sort(above);
-    if (lines.length > 0) return boxRect(number, lines[0]);
-    const ends = sheet.boxes.filter(box => box.nodes.some(matches)).sort(above);
-    if (ends.length > 0) return boxRect(number, ends[ends.length - 1]);
     const others = sheet.nodes.filter(matches);
     if (others.length === 0) continue;
     // Prefer small boxes (a void box, a rule) over a vertical box that can span the whole page.
@@ -454,25 +460,51 @@ export function sourcePathCandidates(
 
 function isInside(file: string, dir: string, api: PathApi): boolean {
   const relative = api.relative(dir, file);
-  return relative !== '' && !relative.startsWith('..') && !api.isAbsolute(relative);
+  return relative !== '' && !/^\.\.(?:[\\/]|$)/.test(relative) && !api.isAbsolute(relative);
 }
 
 /**
  * Input tags of a SyncTeX file whose recorded path resolves to `file`: the reverse of the lookup
- * done for inverse search with {@link sourcePathCandidates}, using the same directories.
+ * done for inverse search with {@link sourcePathCandidates}, using the same directories. As there,
+ * a recorded path stands for its first candidate that exists, so a file of the same name in
+ * another candidate directory does not match.
  *
+ * @param resolve - The canonical path of an existing file (for example, with symbolic links
+ *   resolved), or `undefined` if there is no file at the path. `file` is resolved with it too.
+ *   It is called for the candidates of inputs in the project and of inputs with the file's name.
  * @param same - Compares two paths of the platform (case-insensitively on Windows).
  */
-export function inputTagsForFile(
-  data: SyncTexData, file: string, pdfDir: string, api: PathApi, parentDirs: string[] = [], workspaces: string[] = [],
+export async function inputTagsForFile(
+  data: SyncTexData, file: string, pdfDir: string, api: PathApi & { basename(p: string): string },
+  resolve: (path: string) => Promise<string | undefined>,
+  parentDirs: string[] = [], workspaces: string[] = [],
   same: (a: string, b: string) => boolean = (a, b) => a === b,
-): Set<number> {
+): Promise<Set<number>> {
   const target = api.normalize(file);
+  const canonical = await resolve(target) ?? target;
+  // Inputs of the TeX distribution (outside the project) can only match through the file's name
+  // or its link target's name, so the others are not resolved. Inputs in the project are always
+  // resolved: one may be a link with another name.
+  const names = new Set([api.basename(target), api.basename(canonical)].map(name => name.toLowerCase()));
+  const project = [pdfDir, ...parentDirs, ...workspaces];
+  // Paths are resolved once each, and inputs in parallel: a project can have many inputs.
+  const cache = new Map<string, Promise<string | undefined>>();
+  const cached = (path: string) => {
+    let found = cache.get(path);
+    if (!found) cache.set(path, found = resolve(path));
+    return found;
+  };
   const tags = new Set<number>();
-  for (const [tag, recorded] of data.inputs) {
-    if (sourcePathCandidates(recorded, pdfDir, api, parentDirs, workspaces).some(candidate => same(candidate, target))) {
-      tags.add(tag);
+  await Promise.all([...data.inputs].map(async ([tag, recorded]) => {
+    const name = recorded.split(/[\\/]/).pop()!.toLowerCase();
+    const candidates = sourcePathCandidates(recorded, pdfDir, api, parentDirs, workspaces);
+    if (!names.has(name) && !candidates.some(candidate => project.some(dir => isInside(candidate, dir, api)))) return;
+    for (const candidate of candidates) {
+      const found = await cached(candidate);
+      if (found === undefined) continue;
+      if (same(found, canonical)) tags.add(tag);
+      break;
     }
-  }
+  }));
   return tags;
 }

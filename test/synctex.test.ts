@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import mupdf from 'mupdf';
-import { parseSyncTex, syncTexLookup, syncTexForward, sourcePathCandidates } from '../src/synctex';
+import { parseSyncTex, syncTexLookup, syncTexForward, sourcePathCandidates, inputTagsForFile } from '../src/synctex';
 
 // test/fixtures/synctex/main.pdf was built with `pdflatex -synctex=1 main.tex` (TeX Live 2022) in /work.
 // test/fixtures/synctex-ja/main.pdf was built with `uplatex -synctex=1` and dvipdfmx.
@@ -303,6 +303,23 @@ describe('syncTexForward', () => {
     expect(syncTexForward(data, new Set([999]), 4)).toBeUndefined();
   });
 
+  it('maps the line that ends a paragraph across pages to its last typeset line', () => {
+    // Every line box of the paragraph carries the line where TeX finished it (20).
+    const text = [
+      'SyncTeX Version:1', 'Input:1:a.tex', 'Output:pdf', 'Magnification:1000', 'Unit:1',
+      'X Offset:0', 'Y Offset:0', 'Content:',
+      '{1', '(1,20:0,100:1000,10,2', 'k1,18:10,100:5', 'x1,20:20,100', ')', '}1',
+      '{2', '(1,20:0,50:1000,10,2', 'k1,19:10,50:5', 'x1,20:20,50', ')',
+      '(1,20:0,80:1000,10,2', 'x1,20:20,80', ')', '}2', '',
+    ].join('\n');
+    const rect = syncTexForward(parseSyncTex(text), new Set([1]), 20)!;
+    const unit = 1 / 65781.76;
+    expect(rect.page).toBe(2);
+    expect(rect.y).toBeCloseTo(70 * unit);
+    // A line with words of its own still maps to its first typeset line.
+    expect(syncTexForward(parseSyncTex(text), new Set([1]), 18)!.page).toBe(1);
+  });
+
   it('applies the unit, magnification and offsets to the rectangle', () => {
     const text = [
       'SyncTeX Version:1', 'Input:1:a.tex', 'Output:pdf', 'Magnification:2000', 'Unit:2',
@@ -316,5 +333,62 @@ describe('syncTexForward', () => {
     expect(rect.y).toBeCloseTo(2500 * unit);
     expect(rect.width).toBeCloseTo(100000 * unit);
     expect(rect.height).toBeCloseTo(600 * unit);
+  });
+});
+
+describe('inputTagsForFile', () => {
+  const data = (...inputs: string[]) => parseSyncTex([
+    'SyncTeX Version:1', ...inputs.map((p, i) => `Input:${i + 1}:${p}`), 'Output:pdf', 'Magnification:1000', 'Unit:1',
+    'X Offset:0', 'Y Offset:0', 'Content:', '',
+  ].join('\n'));
+  const existing = (files: Record<string, string>) => async (p: string) => files[p];
+
+  it('matches only the first existing candidate, as inverse search opens', async () => {
+    const synctex = data('/proj/./main.tex');
+    const resolve = existing({ '/proj/main.tex': '/proj/main.tex', '/proj/build/main.tex': '/proj/build/main.tex' });
+    const tags = (file: string) => inputTagsForFile(synctex, file, '/proj/build', path.posix, resolve, ['/proj'], ['/proj']);
+    expect(await tags('/proj/main.tex')).toEqual(new Set([1]));
+    expect(await tags('/proj/build/main.tex')).toEqual(new Set());
+  });
+
+  it('falls back to a later candidate when the first does not exist', async () => {
+    const synctex = data('/work/./main.tex');
+    const resolve = existing({ '/proj/main.tex': '/proj/main.tex' });
+    expect(await inputTagsForFile(synctex, '/proj/main.tex', '/proj/build', path.posix, resolve, ['/proj'], ['/proj']))
+      .toEqual(new Set([1]));
+  });
+
+  it('matches a recorded path that is a link with another name', async () => {
+    const synctex = data('/proj/./alias.tex', '/proj/./entry');
+    const resolve = existing({
+      '/proj/main.tex': '/proj/main.tex', '/proj/alias.tex': '/proj/main.tex', '/proj/entry': '/proj/main.tex',
+    });
+    expect(await inputTagsForFile(synctex, '/proj/main.tex', '/proj', path.posix, resolve, [], ['/proj']))
+      .toEqual(new Set([1, 2]));
+  });
+
+  it('treats a directory whose name starts with two dots as inside the project', async () => {
+    const synctex = data('/proj/./..hidden/entry');
+    const resolve = existing({ '/proj/main.tex': '/proj/main.tex', '/proj/..hidden/entry': '/proj/main.tex' });
+    expect(await inputTagsForFile(synctex, '/proj/main.tex', '/proj', path.posix, resolve, [], ['/proj']))
+      .toEqual(new Set([1]));
+  });
+
+  it('does not resolve distribution files with other names', async () => {
+    const synctex = data('/usr/share/texlive/texmf-dist/tex/latex/base/article.cls', '/proj/./main.tex');
+    const asked: string[] = [];
+    const resolve = async (p: string) => { asked.push(p); return p; };
+    expect(await inputTagsForFile(synctex, '/proj/main.tex', '/proj', path.posix, resolve, [], ['/proj']))
+      .toEqual(new Set([2]));
+    expect(asked.some(p => p.endsWith('article.cls'))).toBe(false);
+  });
+
+  it('matches a file opened through a symbolic link', async () => {
+    const synctex = data('/proj/./src/main.tex', '/proj/./other.tex');
+    const resolve = existing({
+      '/proj/main-link.tex': '/proj/src/main.tex', '/proj/src/main.tex': '/proj/src/main.tex', '/proj/other.tex': '/proj/other.tex',
+    });
+    expect(await inputTagsForFile(synctex, '/proj/main-link.tex', '/proj', path.posix, resolve, [], ['/proj']))
+      .toEqual(new Set([1]));
   });
 });

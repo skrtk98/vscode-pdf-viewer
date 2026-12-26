@@ -295,6 +295,8 @@ function getPageDimensions(pageIndex: number): { width: number; height: number }
  */
 function renderPage(): void {
   if (!doc || !mupdf) return;
+  // Single-page mode shows every page in the same place; the marker belongs to one of them.
+  if (syncTexMarker && syncTexMarker.page !== currentPage) clearSyncTexMarker();
 
   const page = doc.loadPage(currentPage);
   const b = page.getBounds();
@@ -1346,7 +1348,7 @@ interface SyncTexTarget { loadId: unknown; page: number; x: number; y: number; w
 
 /** A forward-search target for a PDF version that has not been loaded yet. */
 let pendingSyncTexTarget: SyncTexTarget | null = null;
-let syncTexMarker: { element: HTMLElement; timer: ReturnType<typeof setTimeout> } | null = null;
+let syncTexMarker: { element: HTMLElement; page: number; timer: ReturnType<typeof setTimeout> } | null = null;
 /** How long the forward-search marker stays visible. */
 const SYNCTEX_MARKER_MS = 2000;
 
@@ -1429,7 +1431,7 @@ function showSyncTexTarget(target: SyncTexTarget): void {
   marker.style.height = `${h}px`;
   host.appendChild(marker);
   marker.scrollIntoView({ block: 'center', inline: 'nearest' });
-  syncTexMarker = { element: marker, timer: setTimeout(clearSyncTexMarker, SYNCTEX_MARKER_MS) };
+  syncTexMarker = { element: marker, page: pageIndex, timer: setTimeout(clearSyncTexMarker, SYNCTEX_MARKER_MS) };
 }
 
 /**
@@ -2126,6 +2128,11 @@ window.addEventListener('message', (event) => {
   }
   if (msg.type === 'syncTexForward') {
     showSyncTexTarget(msg as SyncTexTarget);
+    return;
+  }
+  if (msg.type === 'syncTexForwardCancel') {
+    // A newer forward search started; a position still waiting for its PDF version is outdated.
+    pendingSyncTexTarget = null;
     return;
   }
   if (msg.type === 'password' && pendingPassword && pendingPassword.loadId === msg.loadId) {

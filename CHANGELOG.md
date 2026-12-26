@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Show Line in PDF (SyncTeX)** no longer marks the first page of a paragraph that continues onto the next page when the cursor is on the line that ends it; it marks the paragraph's last line.
+- When the same file name exists in several directories, such as a copy in the build directory, only the file that `Ctrl+Click` would open is matched, so the right PDF answers.
+- A source file opened through a symbolic link is matched with the file TeX read.
+- Running the command again before the first one finishes shows only the latest line, and a PDF rebuilt during the lookup is searched again with its new SyncTeX data.
+- In single-page mode, the marker disappears when you move to another page instead of staying on it.
+
+### Internal
+- Type definitions now match the minimum supported VS Code version (1.85).
+- Moved to TypeScript 7.
+- Split self-contained parts of the webview script into their own modules.
+
+---
+
 ## [1.2.0]
 
 Jump from a line of LaTeX source to the matching spot in the PDF.

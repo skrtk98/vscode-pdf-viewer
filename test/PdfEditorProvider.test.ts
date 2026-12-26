@@ -1052,12 +1052,86 @@ describe('SyncTeX forward search', () => {
     expect(forwardMessages()).toEqual([expect.objectContaining({ loadId: 1 })]);
   });
 
+  /** Hold the next stat of a file until the returned function is called. */
+  function holdStat(name: string) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const stat = vi.mocked(vscode.workspace.fs.stat).getMockImplementation()!;
+    let held = false;
+    vi.mocked(vscode.workspace.fs.stat).mockImplementation(async (uri) => {
+      if (!held && path.basename((uri as { path: string }).path) === name) {
+        held = true;
+        await gate;
+      }
+      return stat(uri);
+    });
+    return release;
+  }
+
+  it('shows only the latest request when an earlier one finishes later', async () => {
+    await project();
+    const release = holdStat('main.tex');
+    const first = provider.syncTexForward(editor('main.tex', 4));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await provider.syncTexForward(editor('main.tex', 8));
+    release();
+    await first;
+    const messages = forwardMessages();
+    expect(messages).toHaveLength(1);
+    expect(messages[0].y).toBeGreaterThan(180);
+  });
+
+  it('starts again with the new data when the PDF is rebuilt during the lookup', async () => {
+    await project();
+    const release = holdStat('main.tex');
+    const request = provider.syncTexForward(editor('main.tex', 8));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    vi.useFakeTimers();
+    try {
+      getOnDidChangeCb()?.({ path: path.join(dir, 'main.pdf') });
+    } finally {
+      vi.useRealTimers();
+    }
+    release();
+    await request;
+    expect(forwardMessages()).toEqual([expect.objectContaining({ loadId: 1 })]);
+  });
+
+  it('gives up quietly when the PDF keeps changing during the lookup', async () => {
+    await project();
+    const stat = vi.mocked(vscode.workspace.fs.stat).getMockImplementation()!;
+    vi.mocked(vscode.workspace.fs.stat).mockImplementation(async (uri) => {
+      if (path.basename((uri as { path: string }).path) === 'main.tex') {
+        vi.useFakeTimers();
+        try {
+          getOnDidChangeCb()?.({ path: path.join(dir, 'main.pdf') });
+        } finally {
+          vi.useRealTimers();
+        }
+      }
+      return stat(uri);
+    });
+    panel.visible = false;
+    await provider.syncTexForward(editor('main.tex', 8));
+    expect(forwardMessages()).toEqual([]);
+    expect(panel.reveal).not.toHaveBeenCalled();
+    expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+  });
+
+  it('tells each viewer to drop a waiting position when a new request starts', async () => {
+    await project();
+    fs.writeFileSync(path.join(dir, 'other.tex'), 'text\n');
+    await provider.syncTexForward(editor('other.tex', 1));
+    expect(mockPostMessage.mock.calls.map(([m]) => m.type)).toContain('syncTexForwardCancel');
+  });
+
   it('prefers visible viewers, then the most recently active one', async () => {
     await project();
     const calls: string[] = [];
     const fake = (name: string, visible: boolean, lastActive: number, answer: 'handled' | 'not-in-data') => ({
       panel: { visible }, lastActive,
       syncTexForward: async () => { calls.push(name); return answer; },
+      cancelPendingForward: () => {},
     });
     const viewers = (provider as unknown as { viewers: Set<unknown> }).viewers;
     viewers.clear();
@@ -1066,6 +1140,24 @@ describe('SyncTeX forward search', () => {
     viewers.add(fake('visible-new', true, 5, 'not-in-data'));
     await provider.syncTexForward(editor('main.tex', 8));
     expect(calls).toEqual(['visible-new', 'visible-old', 'hidden-recent']);
+  });
+
+  it('asks the next viewer when one gives up because its PDF keeps changing', async () => {
+    await project();
+    const calls: string[] = [];
+    const fake = (name: string, lastActive: number, answer: 'handled' | 'not-in-data' | 'stale') => ({
+      panel: { visible: true }, lastActive,
+      syncTexForward: async () => { calls.push(name); return answer; },
+      cancelPendingForward: () => {},
+    });
+    const viewers = (provider as unknown as { viewers: Set<unknown> }).viewers;
+    viewers.clear();
+    viewers.add(fake('changing', 2, 'stale'));
+    viewers.add(fake('other', 1, 'not-in-data'));
+    await provider.syncTexForward(editor('main.tex', 8));
+    expect(calls).toEqual(['changing', 'other']);
+    // The changing PDF may have the data, so there is no advice to compile with SyncTeX.
+    expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
   });
 });
 

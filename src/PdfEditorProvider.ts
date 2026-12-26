@@ -61,21 +61,29 @@ export function clampSetting(value: unknown, min: number, max: number, fallback:
 export const VIEWER_OPEN_CONTEXT = 'pdfViewer.viewerOpen';
 
 /** What a viewer did with a forward-search request. */
-type ForwardResult = 'handled' | 'not-in-data';
+/** `stale`: the PDF kept changing during the lookup, so this viewer gave up without answering. */
+type ForwardResult = 'handled' | 'not-in-data' | 'stale';
 
 /** An open viewer, as seen by commands that act on PDFs from elsewhere. */
 interface ViewerHandle {
   readonly panel: vscode.WebviewPanel;
   /** Order in which viewers were last active; higher is more recent. */
   lastActive: number;
-  /** Show where a source line was typeset, if this PDF's SyncTeX data includes the file. */
-  syncTexForward(file: vscode.Uri, line: number): Promise<ForwardResult>;
+  /**
+   * Show where a source line was typeset, if this PDF's SyncTeX data includes the file.
+   *
+   * @param current - Whether the request is still the latest; a newer one makes it do nothing more.
+   */
+  syncTexForward(file: vscode.Uri, line: number, current: () => boolean): Promise<ForwardResult>;
+  /** Drop a position sent earlier that the webview is keeping until a newer PDF version loads. */
+  cancelPendingForward(): void;
 }
 
 export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<PdfDocument> {
   private readonly context: vscode.ExtensionContext;
   private readonly viewers = new Set<ViewerHandle>();
   private activation = 0;
+  private forwardRequest = 0;
 
   constructor(context: vscode.ExtensionContext) {
     this.context = context;
@@ -107,11 +115,21 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         }
       }
     }
+    // Only the latest request moves a PDF, even if an earlier one finishes reading later.
+    const request = ++this.forwardRequest;
+    const current = () => request === this.forwardRequest;
+    // A position an earlier request left waiting for a reload would otherwise appear after this one.
+    for (const viewer of this.viewers) viewer.cancelPendingForward();
     const viewers = [...this.viewers].sort((a, b) =>
       Number(b.panel.visible) - Number(a.panel.visible) || b.lastActive - a.lastActive);
+    let stale = false;
     for (const viewer of viewers) {
-      if (await viewer.syncTexForward(source.uri, line + 1) === 'handled') return;
+      const result = await viewer.syncTexForward(source.uri, line + 1, current);
+      if (result === 'handled' || !current()) return;
+      if (result === 'stale') stale = true;
     }
+    // A PDF that kept changing may well have the data; asking to compile with SyncTeX would mislead.
+    if (stale) return;
     const name = path.posix.basename(source.uri.path);
     vscode.window.showInformationMessage(
       viewers.length === 0
@@ -287,7 +305,7 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       const root = folder ? toPath(folder.uri) : undefined;
       if (root !== undefined) {
         const relative = api.relative(root, pdfDir);
-        if (relative && !relative.startsWith('..') && !api.isAbsolute(relative)) {
+        if (relative && !/^\.\.(?:[\\/]|$)/.test(relative) && !api.isAbsolute(relative)) {
           for (let dir = api.dirname(pdfDir); ; dir = api.dirname(dir)) {
             roots.push(dir);
             if (dir === root || api.dirname(dir) === dir) break;
@@ -407,10 +425,32 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       }
     };
 
-    const syncTexForwardFor = async (file: vscode.Uri, line: number): Promise<ForwardResult> => {
+    // Canonical path of an existing source file, for matching it against the SyncTeX inputs.
+    const resolveSource = async (candidate: string): Promise<string | undefined> => {
+      const local = document.uri.scheme === 'file';
+      const uri = local ? vscode.Uri.file(candidate) : document.uri.with({ path: candidate });
+      try {
+        const stat = await vscode.workspace.fs.stat(uri);
+        if (!(stat.type & vscode.FileType.File)) return undefined;
+      } catch {
+        return undefined;
+      }
+      if (!local) return candidate;
+      // The editor may show the file through a symbolic link.
+      return fs.promises.realpath(candidate).catch(() => candidate);
+    };
+
+    const syncTexForwardFor = async (
+      file: vscode.Uri, line: number, current: () => boolean, attempt = 0,
+    ): Promise<ForwardResult> => {
       if (disposed) return 'not-in-data';
       // Sources are resolved on the PDF's own file system.
       if (file.scheme !== document.uri.scheme || file.authority !== document.uri.authority) return 'not-in-data';
+      // The PDF can be rebuilt while the files are read; the position then comes from the new data.
+      const requestLoad = loadId;
+      // After a few rebuilds in a row, give up rather than use data for a version no longer shown.
+      const reloaded = () => requestLoad !== loadId;
+      const again = () => attempt < 3 ? syncTexForwardFor(file, line, current, attempt + 1) : Promise.resolve<ForwardResult>('stale');
       let synced: Awaited<ReturnType<typeof loadSyncTex>>;
       try {
         synced = await loadSyncTex();
@@ -419,13 +459,19 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         // so that another open PDF can still answer.
         return 'not-in-data';
       }
+      if (reloaded()) return again();
       if (!synced || disposed) return 'not-in-data';
       const { local, api, toPath, pdfDir, roots, workspaces } = sourceContext();
       const windows = local && process.platform === 'win32';
       const same = (a: string, b: string) => windows ? a.toLowerCase() === b.toLowerCase() : a === b;
-      const tags = inputTagsForFile(synced.data, toPath(file), pdfDir, api, roots, workspaces, same);
+      const tags = await inputTagsForFile(synced.data, toPath(file), pdfDir, api, resolveSource, roots, workspaces, same);
+      if (reloaded()) return again();
       if (tags.size === 0) return 'not-in-data';
-      if (await buildInProgress(synced.mtime)) {
+      if (!current() || disposed) return 'handled';
+      const building = await buildInProgress(synced.mtime);
+      if (reloaded()) return again();
+      if (!current() || disposed) return 'handled';
+      if (building) {
         showBuildInProgress();
         return 'handled';
       }
@@ -434,13 +480,16 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         vscode.window.showInformationMessage('MuPDF Viewer: No position found in the PDF for this line.');
         return 'handled';
       }
-      if (disposed) return 'handled';
       if (!webviewPanel.visible) webviewPanel.reveal(webviewPanel.viewColumn, true);
-      // The SyncTeX data belongs to the latest PDF version; the viewer waits for it if still loading.
-      await webview.postMessage({ type: 'syncTexForward', loadId, ...rect });
+      // The SyncTeX data belongs to the PDF version requestLoad; the viewer waits for it if still
+      // loading, and ignores it once a newer version is shown.
+      await webview.postMessage({ type: 'syncTexForward', loadId: requestLoad, ...rect });
       return 'handled';
     };
-    const handle: ViewerHandle = { panel: webviewPanel, lastActive: ++this.activation, syncTexForward: syncTexForwardFor };
+    const handle: ViewerHandle = {
+      panel: webviewPanel, lastActive: ++this.activation, syncTexForward: syncTexForwardFor,
+      cancelPendingForward: () => { if (!disposed) void webview.postMessage({ type: 'syncTexForwardCancel' }); },
+    };
     this.viewers.add(handle);
     this.updateViewerContext();
     const viewState = webviewPanel.onDidChangeViewState?.((e) => {
