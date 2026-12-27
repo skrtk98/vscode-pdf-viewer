@@ -1,5 +1,7 @@
 /** Getting the PDF bytes into the webview. */
 
+import { PartialFile, PROGRESSIVE_MIN_BYTES, responseVersion } from './partialPdf';
+
 /**
  * Normalize PDF bytes posted by the host, which may arrive as a typed array
  * or, depending on the transport, as a plain array or object of numbers.
@@ -30,10 +32,13 @@ export function formatMegabytes(bytes: number): string {
  * @param url - Webview resource URL of the PDF.
  * @param signal - Aborts the download when a newer load supersedes it.
  * @param onProgress - Receives a status message and the completed fraction, or `null` when the size is unknown.
+ * @param onPartial - For a large file of known size and version, receives
+ *   the buffer being filled as a {@link PartialFile}, before the first bytes arrive.
  * @returns The complete file contents.
  */
 export async function fetchPdf(
   url: string, signal: AbortSignal, onProgress: (message: string, fraction: number | null) => void,
+  onPartial?: (file: PartialFile) => void,
 ): Promise<Uint8Array> {
   // VS Code's webview service worker caches plain GETs, validated only by size
   // and mtime, but streams range requests straight from disk without caching.
@@ -47,6 +52,11 @@ export async function fetchPdf(
   const reader = response.body.getReader();
   // Write into one buffer when the size is known, avoiding a second full copy.
   const buffer = total ? new Uint8Array(total) : null;
+  // Without a version label, range answers could come from a newer file of the same size.
+  const version = responseVersion(response);
+  const partial = buffer && response.status === 206 && total >= PROGRESSIVE_MIN_BYTES && version !== null
+    ? new PartialFile(buffer, version) : null;
+  if (partial) onPartial?.(partial);
   const chunks: Uint8Array[] = [];
   let received = 0;
   let lastReport = 0;
@@ -59,6 +69,7 @@ export async function fetchPdf(
       if (buffer) {
         if (received + value.byteLength > total) throw new Error('Response is longer than its declared size');
         buffer.set(value, received);
+        partial?.setReceived(received + value.byteLength);
       } else {
         chunks.push(value);
       }

@@ -1,0 +1,37 @@
+import mupdf from 'mupdf';
+
+/**
+ * Build a PDF of incompressible page images, with the images first and the
+ * pages, page index and cross-reference table after them, so a page's image
+ * is far from the page that draws it.
+ *
+ * @param pages - Number of pages.
+ * @param side - Image width and height in pixels; each image is about `3 * side²` bytes.
+ * @returns The file.
+ */
+export function bigPdf(pages = 12, side = 400): Uint8Array {
+  const doc = new mupdf.PDFDocument();
+  const font = doc.addSimpleFont(new mupdf.Font('Times-Roman'));
+  let seed = 12345;
+  const images = [];
+  for (let i = 0; i < pages; i++) {
+    const samples = new Uint8Array(3 * side * side);
+    for (let j = 0; j < samples.length; j++) {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      samples[j] = seed >>> 24;
+    }
+    images.push(doc.addStream(samples, {
+      Type: 'XObject', Subtype: 'Image', Width: side, Height: side, ColorSpace: 'DeviceRGB', BitsPerComponent: 8,
+    }));
+  }
+  for (let i = 0; i < pages; i++) {
+    const resources = doc.addObject({ XObject: { Im0: images[i] }, Font: { F1: font } });
+    const contents = `q 400 0 0 400 100 300 cm /Im0 Do Q BT /F1 36 Tf 100 150 Td (Page ${i + 1}) Tj ET`;
+    doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, resources, contents));
+  }
+  const buffer = doc.saveToBuffer('compress');
+  const bytes = new Uint8Array(buffer.asUint8Array());
+  buffer.destroy();
+  doc.destroy();
+  return bytes;
+}

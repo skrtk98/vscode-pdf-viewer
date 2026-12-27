@@ -3,6 +3,7 @@ import { renderTile } from './raster';
 import { createPageTransform, tileTransform, transformPoint, canvasPointToPage, PageTransform, Matrix, buildOutlineTree, OutlineNode } from './coords';
 import { CharInfo, findClosestChar, computeSelectionQuads, extractSelectedText, expandWordAtChar } from './textSelection';
 import { toBytes, fetchPdf } from './pdfFetch';
+import { PartialFile, fetchRange, untilComplete } from './partialPdf';
 import { showContextMenu } from './contextMenu';
 
 declare global {
@@ -287,6 +288,23 @@ function getPageDimensions(pageIndex: number): { width: number; height: number }
 }
 
 /**
+ * Convert an RGB pixmap without alpha into canvas image data.
+ *
+ * @param pixmap - The rendered page.
+ * @returns Opaque RGBA image data of the same size.
+ */
+function pixmapImage(pixmap: MupdfTypes.Pixmap): ImageData {
+  const rgb = pixmap.getPixels();
+  const pw = pixmap.getWidth();
+  const ph = pixmap.getHeight();
+  const rgba = new Uint8ClampedArray(pw * ph * 4);
+  for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
+    rgba[j] = rgb[i]; rgba[j + 1] = rgb[i + 1]; rgba[j + 2] = rgb[i + 2]; rgba[j + 3] = 255;
+  }
+  return new ImageData(rgba, pw, ph);
+}
+
+/**
  * Render the current page onto the single-page canvas.
  *
  * Computes the pixmap at the current render scale and rotation, writes the
@@ -306,15 +324,10 @@ function renderPage(): void {
   const matrix = geometry.matrix;
 
   const pixmap = page.toPixmap(matrix, mupdf.ColorSpace.DeviceRGB, false);
-  const rgb = pixmap.getPixels();
-  const pw = pixmap.getWidth();
-  const ph = pixmap.getHeight();
+  const image = pixmapImage(pixmap);
+  const pw = image.width;
+  const ph = image.height;
   singleTransform = tileTransform(mupdf, geometry, pixmap.getBounds() as MupdfTypes.Rect);
-
-  const rgba = new Uint8ClampedArray(pw * ph * 4);
-  for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
-    rgba[j] = rgb[i]; rgba[j + 1] = rgb[i + 1]; rgba[j + 2] = rgb[i + 2]; rgba[j + 3] = 255;
-  }
 
   canvas.width = pw;
   canvas.height = ph;
@@ -326,7 +339,7 @@ function renderPage(): void {
   overlayCanvas.style.width = canvas.style.width;
   overlayCanvas.style.height = canvas.style.height;
 
-  ctx.putImageData(new ImageData(rgba, pw, ph), 0, 0);
+  ctx.putImageData(image, 0, 0);
 
   pixmap.destroy();
   page.destroy();
@@ -473,6 +486,7 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
 
     clearSyncTexMarker();
     doc = newDoc;
+    previewShown = false;
     totalPages = doc.countPages();
     // Keep rotations across reloads (the viewer shows one file), keyed by page
     // number; drop those for pages the new version no longer has.
@@ -1766,6 +1780,7 @@ function setViewMode(mode: ViewMode): void {
     btnViewMode.classList.add('active');
     btnViewMode.title = 'Switch to single page view';
     if (doc) buildScrollContainer();
+    else redrawPreview?.();
   } else {
     scrollContainer.style.display = 'none';
     canvasWrapper.style.display = '';
@@ -1776,6 +1791,7 @@ function setViewMode(mode: ViewMode): void {
     btnViewMode.classList.remove('active');
     btnViewMode.title = 'Switch to scroll view';
     if (doc) renderPage();
+    else redrawPreview?.();
   }
 }
 
@@ -2068,6 +2084,158 @@ let activeLoadId: unknown;
 let loadGeneration = 0;
 let loadAbort: AbortController | null = null;
 
+/** `loadGeneration` of the load whose preview may still draw; 0 when none. */
+let previewGeneration = 0;
+/** Redraws the running preview, for a switch of view mode. */
+let redrawPreview: (() => void) | null = null;
+/** Whether a preview is on screen with no document behind it. */
+let previewShown = false;
+/** Pages a preview draws in scroll mode at most. */
+const PREVIEW_MAX_PAGES = 4;
+
+/** Remove a preview whose file did not open, so it does not pass for the document. */
+function clearPreview(): void {
+  if (!previewShown || doc) return;
+  previewShown = false;
+  scrollContainer.innerHTML = '';
+  canvas.width = 0;
+  canvas.height = 0;
+  overlayCanvas.width = 0;
+  overlayCanvas.height = 0;
+  pageCount.textContent = '1';
+  pageInput.value = '1';
+}
+
+/**
+ * While a large PDF downloads for the first time, draw the pages in view as
+ * soon as their bytes are in, fetching those bytes ahead of the download.
+ * Nothing else works yet: when the full file arrives, {@link loadDocument}
+ * opens it as usual and draws over the preview.  Any failure just leaves the
+ * download to finish.
+ *
+ * @param file - The download's buffer, filling in.
+ * @param url - Webview resource URL of the PDF, for range requests.
+ * @param generation - The load's {@link loadGeneration}.
+ * @param signal - Aborted when the download ends or a newer load starts.
+ */
+async function showPreview(file: PartialFile, url: string, generation: number, signal: AbortSignal): Promise<void> {
+  if (!mupdf) return;
+  const engine = mupdf;
+  const live = () => previewGeneration === generation && !doc && !signal.aborted;
+  const fetchBytes = (start: number, end: number) => fetchRange(url, file, start, end, signal);
+  const run = <T>(attempt: () => T, discard: (result: T) => void = () => {}) =>
+    untilComplete(file, fetchBytes, attempt, discard, signal);
+  const zoom = defaultSettings.defaultZoom;
+  const viewScale = zoom && zoom > 0 ? zoom : scale;
+  const resolution = viewScale * dpr * ((defaultSettings.renderResolution ?? 96) / 96);
+  let previewDoc: MupdfTypes.Document | null = null;
+  let redraw: (() => void) | null = null;
+
+  /**
+   * Render part of a page as {@link renderScrollPage} does: the top-left
+   * `cssWidth` × `cssHeight` CSS pixels, or the whole page when omitted.
+   */
+  const renderOne = (opened: MupdfTypes.Document, pageIndex: number, cssWidth = Infinity, cssHeight = Infinity) => run(() => {
+    const page = opened.loadPage(pageIndex);
+    try {
+      const bounds = page.getBounds();
+      const size = createPageTransform(engine, bounds, 1, getRotation(pageIndex));
+      const width = Math.round(size.width * viewScale);
+      const height = Math.round(size.height * viewScale);
+      const tileCssW = Math.min(width, cssWidth);
+      const tileCssH = Math.min(height, cssHeight);
+      const rs = Math.min(clampRenderScale(resolution, size.width, size.height),
+        (MAX_PIXMAP_DIM / tileCssW) * viewScale, (MAX_PIXMAP_DIM / tileCssH) * viewScale);
+      const geometry = createPageTransform(engine, bounds, rs, getRotation(pageIndex));
+      const devScale = rs / viewScale;
+      const pixels = renderTile(engine, page, geometry.matrix,
+        [0, 0, Math.ceil(tileCssW * devScale), Math.ceil(tileCssH * devScale)]);
+      return { width, height, tileCssW, tileCssH, image: new ImageData(pixels.data, pixels.width, pixels.height) };
+    } finally {
+      page.destroy();
+    }
+  });
+
+  let drawing = 0;
+  const draw = async (opened: MupdfTypes.Document, count: number) => {
+    const token = ++drawing;
+    const current = () => live() && token === drawing;
+    const mode = viewMode;
+    if (mode === 'single') {
+      const { width, height, image } = await renderOne(opened, 0);
+      if (!current() || viewMode !== mode) return;
+      canvas.width = image.width;
+      canvas.height = image.height;
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+      overlayCanvas.width = image.width;
+      overlayCanvas.height = image.height;
+      overlayCanvas.style.width = canvas.style.width;
+      overlayCanvas.style.height = canvas.style.height;
+      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      ctx.putImageData(image, 0, 0);
+      previewShown = true;
+      return;
+    }
+    let filled = 0;
+    for (let pageIndex = 0; pageIndex < Math.min(count, PREVIEW_MAX_PAGES) && filled < canvasContainer.clientHeight; pageIndex++) {
+      // Only what is in view plus a margin, as in renderScrollPage: high zoom levels make whole pages huge.
+      const { width, height, tileCssW, tileCssH, image } = await renderOne(opened, pageIndex,
+        canvasContainer.clientWidth + TILE_MARGIN_CSS, canvasContainer.clientHeight - filled + TILE_MARGIN_CSS);
+      if (!current() || viewMode !== mode) return;
+      if (pageIndex === 0) scrollContainer.innerHTML = '';
+      // No data-page: the scroll-mode handlers look for that and leave these alone.
+      const wrapper = document.createElement('div');
+      wrapper.className = 'scroll-page';
+      wrapper.style.width = `${width}px`;
+      wrapper.style.height = `${height}px`;
+      const pageCanvas = document.createElement('canvas');
+      pageCanvas.className = 'scroll-page-canvas';
+      pageCanvas.width = image.width;
+      pageCanvas.height = image.height;
+      pageCanvas.style.position = 'absolute';
+      pageCanvas.style.left = '0px'; pageCanvas.style.top = '0px';
+      pageCanvas.style.width = `${Math.round(tileCssW)}px`;
+      pageCanvas.style.height = `${Math.round(tileCssH)}px`;
+      pageCanvas.getContext('2d')!.putImageData(image, 0, 0);
+      wrapper.appendChild(pageCanvas);
+      scrollContainer.appendChild(wrapper);
+      previewShown = true;
+      filled += height;
+    }
+  };
+
+  try {
+    previewDoc = await run(() => {
+      const stream = new engine.Stream(file.handle());
+      try {
+        return engine.Document.openDocument(stream, 'application/pdf');
+      } finally {
+        stream.destroy();
+      }
+    }, opened => opened.destroy());
+    const opened = previewDoc;
+    if (!live() || opened.needsPassword()) return;
+    const count = await run(() => opened.countPages());
+    if (!live() || count === 0) return;
+    pageCount.textContent = String(count);
+    pageInput.value = '1';
+    const failed = (err: unknown) => {
+      if (!signal.aborted) console.warn('[pdf-viewer] Preview stopped; waiting for the full download:', err);
+    };
+    redraw = () => { if (live()) draw(opened, count).catch(failed); };
+    redrawPreview = redraw;
+    await draw(opened, count);
+    // Keep the document for a redraw until the download ends.
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  } catch (err) {
+    if (!signal.aborted) console.warn('[pdf-viewer] Preview stopped; waiting for the full download:', err);
+  } finally {
+    if (redraw && redrawPreview === redraw) redrawPreview = null;
+    previewDoc?.destroy();
+  }
+}
+
 /**
  * Handle a `load` message: obtain the bytes from `data` or by fetching `url`,
  * then open the document.  A failed fetch asks the host to send the bytes.
@@ -2091,16 +2259,30 @@ async function handleLoad(msg: any): Promise<void> {
   if (typeof msg.url === 'string') {
     const abort = new AbortController();
     loadAbort = abort;
+    // The preview's range requests stop with the download, however it ends.
+    const previewAbort = new AbortController();
+    abort.signal.addEventListener('abort', () => previewAbort.abort(), { once: true });
     try {
-      data = await fetchPdf(msg.url, abort.signal, showProgress);
+      // Only a first open: afterwards the previous version stays in view until the new one is in.
+      const preview = !hasLoadedDocument && !doc
+        ? (file: PartialFile) => {
+          previewGeneration = generation;
+          void showPreview(file, msg.url, generation, previewAbort.signal);
+        }
+        : undefined;
+      data = await fetchPdf(msg.url, abort.signal, showProgress, preview);
     } catch (err) {
       if (generation !== loadGeneration) return;
       hideProgress();
+      // The host may fail to read the file too; a preview must not stay as if it were the document.
+      clearPreview();
       console.warn('[pdf-viewer] Fetching the PDF failed; asking the host for its bytes:', err);
       vscode.postMessage({ type: 'fetchFailed', loadId: msg.loadId });
       return;
     } finally {
       if (loadAbort === abort) loadAbort = null;
+      if (previewGeneration === generation) previewGeneration = 0;
+      previewAbort.abort();
     }
     if (generation !== loadGeneration) return;
     hideProgress();
@@ -2109,9 +2291,11 @@ async function handleLoad(msg: any): Promise<void> {
     data = toBytes(msg.data);
   }
   activeLoadId = msg.loadId;
-  if (loadDocument(data, msg.password as string | undefined) === 'password') {
+  const result = loadDocument(data, msg.password as string | undefined);
+  if (result === 'password') {
     pendingPassword = { loadId: msg.loadId, data };
   }
+  if (result !== 'opened') clearPreview();
 }
 
 window.addEventListener('message', (event) => {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import mupdf from 'mupdf';
 import { readFileSync } from 'node:fs';
 import { createViewer } from './viewerHarness';
+import { bigPdf } from './bigPdf';
 
 let viewer: ReturnType<typeof createViewer> | undefined;
 afterEach(() => { viewer?.dispose(); viewer = undefined; });
@@ -335,6 +336,235 @@ describe('document loading', () => {
     await viewer.load('simple');
     const panel = viewer.element('outline-panel');
     expect(panel.children.map(c => [c.className, c.textContent])).toEqual([['outline-empty', 'No outline']]);
+  });
+});
+
+describe('progressive loading', () => {
+  const bytes = bigPdf(30);
+  const gate = () => { let open!: () => void; const promise = new Promise<void>(r => { open = r; }); return { promise, open }; };
+  const settle = async (done: () => boolean) => {
+    for (let i = 0; i < 200 && !done(); i++) await new Promise(r => setTimeout(r, 0));
+  };
+  /** Page 1 as the viewer draws it at the current scale, from the whole file. */
+  const expectedFirstPage = (v: ReturnType<typeof createViewer>) => {
+    v.evaluate('globalThis').bigBytes = bytes;
+    return v.evaluate(`(() => {
+      const d = engine.Document.openDocument(bigBytes, 'application/pdf');
+      const p = d.loadPage(0);
+      const b = p.getBounds();
+      const g = createPageTransform(engine, b, clampRenderScale(computeRenderScale(), 612, 792), 0);
+      const px = p.toPixmap(g.matrix, engine.ColorSpace.DeviceRGB, false);
+      const image = pixmapImage(px);
+      px.destroy(); p.destroy(); d.destroy();
+      return image;
+    })()`);
+  };
+  const rangeBytes = (v: ReturnType<typeof createViewer>) => v.requests
+    .map(r => /^bytes=(\d+)-(\d+)$/.exec(r.headers.Range))
+    .filter(m => m !== null)
+    .reduce((sum, m) => sum + Number(m![2]) - Number(m![1]) + 1, 0);
+
+  it('draws the first page of a large PDF before the download finishes, then opens it as usual', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children.length > 0);
+
+    expect(viewer.evaluate('doc')).toBe(null);
+    expect(container.children).toHaveLength(1);
+    expect(container.children[0].dataset.page).toBeUndefined();
+    const drawn = container.children[0].children[0].image;
+    const expected = expectedFirstPage(viewer);
+    expect([drawn.width, drawn.height]).toEqual([expected.width, expected.height]);
+    expect(Buffer.from(drawn.data).equals(Buffer.from(expected.data))).toBe(true);
+    expect(viewer.element('page-count').textContent).toBe('30');
+    // Only the parts the first page needs, beyond the half the download has delivered.
+    expect(rangeBytes(viewer)).toBeGreaterThan(0);
+    expect(rangeBytes(viewer)).toBeLessThan(bytes.byteLength / 4);
+
+    slow.open();
+    await load;
+    expect(viewer.evaluate('totalPages')).toBe(30);
+    expect(container.children).toHaveLength(30);
+    expect(container.children[0].dataset.page).toBe('0');
+    expect(viewer.messages.filter(m => m.type === 'error')).toEqual([]);
+  });
+
+  it('draws the page in single-page mode', async () => {
+    viewer = createViewer();
+    viewer.evaluate("PROGRESSIVE_MIN_BYTES = 0; setViewMode('single');");
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    const canvas = viewer.element('pdf-canvas');
+    await settle(() => canvas.image !== undefined);
+    expect(viewer.evaluate('doc')).toBe(null);
+    const expected = expectedFirstPage(viewer);
+    expect(Buffer.from(canvas.image.data).equals(Buffer.from(expected.data))).toBe(true);
+    slow.open();
+    await load;
+    expect(viewer.evaluate('totalPages')).toBe(30);
+  });
+
+  it('waits for the whole file when range requests are not answered as ranges', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise, noRanges: true });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    await settle(() => viewer!.requests.length > 1);
+    for (let i = 0; i < 20; i++) await new Promise(r => setTimeout(r, 0));
+    expect(viewer.element('scroll-container').children).toHaveLength(0);
+    slow.open();
+    await load;
+    expect(viewer.evaluate('totalPages')).toBe(30);
+    expect(viewer.messages.filter(m => m.type === 'error')).toEqual([]);
+  });
+
+  it('keeps the previous version in view on a reload instead of previewing', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    viewer.served.set('pdf:big', bytes);
+    await viewer.loadUrl('pdf:big', { loadId: 0 });
+    viewer.requests.length = 0;
+    await viewer.loadUrl('pdf:big', { loadId: 1 });
+    expect(viewer.requests).toEqual([{ url: 'pdf:big', headers: { Range: 'bytes=0-' } }]);
+  });
+
+  it('leaves files under the size threshold to the download alone', async () => {
+    viewer = createViewer();
+    viewer.evaluate(`PROGRESSIVE_MIN_BYTES = ${bytes.byteLength + 1};`);
+    viewer.served.set('pdf:big', bytes);
+    await viewer.loadUrl('pdf:big', { loadId: 0 });
+    expect(viewer.requests).toEqual([{ url: 'pdf:big', headers: { Range: 'bytes=0-' } }]);
+  });
+
+  it('stops when a range answer is from another version of the file', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise, rangeVersion: '"v2"' });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    await settle(() => viewer!.requests.length > 1);
+    for (let i = 0; i < 20; i++) await new Promise(r => setTimeout(r, 0));
+    expect(viewer.element('scroll-container').children).toHaveLength(0);
+    slow.open();
+    await load;
+    expect(viewer.evaluate('totalPages')).toBe(30);
+  });
+
+  it('waits for the whole file when the download has no version label', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise, noVersion: true });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    for (let i = 0; i < 40; i++) await new Promise(r => setTimeout(r, 0));
+    expect(viewer.requests).toHaveLength(1);
+    slow.open();
+    await load;
+    expect(viewer.evaluate('totalPages')).toBe(30);
+  });
+
+  it('removes the preview when the download fails', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise, failAfterGate: true });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children.length > 0);
+    slow.open();
+    await load;
+    expect(viewer.messages).toEqual([{ type: 'fetchFailed', loadId: 0 }]);
+    expect(container.children).toHaveLength(0);
+    expect(viewer.element('page-count').textContent).toBe('1');
+  });
+
+  it('draws only the part of the page in view at a high zoom', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0, defaultZoom: 8 });
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children.length > 0);
+    const wrapper = container.children[0];
+    expect([wrapper.style.width, wrapper.style.height]).toEqual([`${612 * 8}px`, `${792 * 8}px`]);
+    // The container is 800 × 600 CSS pixels; the margin is 600 on each side that can scroll into view.
+    const tile = wrapper.children[0];
+    expect([tile.width, tile.height]).toEqual([1400, 1200]);
+    expect([tile.style.width, tile.style.height]).toEqual(['1400px', '1200px']);
+    slow.open();
+    await load;
+  });
+
+  it('cancels its range requests when the download finishes first', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const ranges = gate();
+    viewer.served.set('pdf:big', { bytes, gate: Promise.resolve(), rangeGate: ranges.promise });
+    await viewer.loadUrl('pdf:big', { loadId: 0 });
+    expect(viewer.evaluate('totalPages')).toBe(30);
+    expect(viewer.rangeSignals.length).toBeGreaterThan(0);
+    expect(viewer.rangeSignals.every(signal => signal.aborted)).toBe(true);
+    ranges.open();
+  });
+
+  it('removes the preview when the version that replaces it does not open', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const old = viewer.loadUrl('pdf:big', { loadId: 0 });
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children.length > 0);
+    expect(viewer.element('page-count').textContent).toBe('30');
+    await viewer.loadData(new Uint8Array(readFileSync('test/fixtures/corrupted.pdf')), { loadId: 1 });
+    expect(viewer.messages.some(m => m.type === 'error')).toBe(true);
+    expect(container.children).toHaveLength(0);
+    expect(viewer.element('page-count').textContent).toBe('1');
+    slow.open();
+    await old;
+  });
+
+  it('draws the preview again in the view mode switched to', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    await settle(() => viewer!.element('scroll-container').children.length > 0);
+    viewer.evaluate("setViewMode('single');");
+    const canvas = viewer.element('pdf-canvas');
+    await settle(() => canvas.image !== undefined);
+    expect(Buffer.from(canvas.image.data).equals(Buffer.from(expectedFirstPage(viewer).data))).toBe(true);
+    slow.open();
+    await load;
+    expect(viewer.evaluate('totalPages')).toBe(30);
+  });
+
+  it('stops drawing a preview once a newer load starts', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    const ranges = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise, rangeGate: ranges.promise });
+    const old = viewer.loadUrl('pdf:big', { loadId: 0 });
+    // The preview is waiting on its first range request.
+    await settle(() => viewer!.requests.length > 1);
+    const newer = gate();
+    viewer.served.set('pdf:newer', { bytes, gate: newer.promise, noRanges: true });
+    const load = viewer.loadUrl('pdf:newer', { loadId: 1 });
+    ranges.open();
+    for (let i = 0; i < 100; i++) await new Promise(r => setTimeout(r, 0));
+    expect(viewer.element('scroll-container').children).toHaveLength(0);
+    slow.open(); newer.open();
+    await old; await load;
+    expect(viewer.evaluate('totalPages')).toBe(30);
   });
 });
 

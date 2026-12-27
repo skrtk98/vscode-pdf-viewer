@@ -10,10 +10,19 @@ export function createViewer() {
   const workerMessages: any[] = [];
   const thumbnailFetches: (() => void)[] = [];
   /**
-   * PDF responses by URL, answered as VS Code answers `Range: bytes=0-`.
-   * `gate` holds the second half of the body until the test releases it.
+   * PDF responses by URL, answered as VS Code answers range requests.
+   * `gate` holds the second half of a `bytes=0-` body until the test releases it;
+   * `noRanges` answers other ranges with the whole file, as a server without range support would;
+   * `rangeGate` holds answers to other ranges; `rangeVersion` labels them
+   * with another ETag, as after the file changed on disk; `noVersion` omits the
+   * ETag; `failAfterGate` ends the `bytes=0-` body with an error instead of its second half.
    */
-  const served = new Map<string, Uint8Array | Error | { bytes: Uint8Array; gate: Promise<void> }>();
+  const served = new Map<string, Uint8Array | Error | {
+    bytes: Uint8Array; gate: Promise<void>; noRanges?: boolean; rangeGate?: Promise<void>; rangeVersion?: string;
+    noVersion?: boolean; failAfterGate?: boolean;
+  }>();
+  /** Signals of the requests for other ranges than `bytes=0-`. */
+  const rangeSignals: AbortSignal[] = [];
   const requests: { url: string; headers: Record<string, string> }[] = [];
   const status: string[] = [];
   const clipboard: string[] = [];
@@ -108,7 +117,22 @@ export function createViewer() {
       }
       requests.push({ url, headers: init?.headers ?? {} });
       if (entry instanceof Error) throw entry;
-      const { bytes, gate } = entry instanceof Uint8Array ? { bytes: entry, gate: Promise.resolve() } : entry;
+      const { bytes, gate, noRanges, rangeGate, rangeVersion, noVersion, failAfterGate } = entry instanceof Uint8Array
+        ? { bytes: entry, gate: Promise.resolve() } as { bytes: Uint8Array; gate: Promise<void>; noRanges?: boolean; rangeGate?: Promise<void>; rangeVersion?: string; noVersion?: boolean; failAfterGate?: boolean }
+        : entry;
+      const range = /^bytes=(\d+)-(\d+)$/.exec(init?.headers?.Range ?? '');
+      if (range) {
+        if (init?.signal) rangeSignals.push(init.signal);
+        await rangeGate;
+        init?.signal?.throwIfAborted();
+        if (noRanges) return new Response(bytes.slice(), { status: 200 });
+        const start = Number(range[1]);
+        const end = Math.min(Number(range[2]), bytes.byteLength - 1);
+        return new Response(bytes.slice(start, end + 1), {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${start}-${end}/${bytes.byteLength}`, ETag: rangeVersion ?? '"v1"' },
+        });
+      }
       const half = bytes.byteLength >> 1;
       const signal = init?.signal;
       const body = new ReadableStream<Uint8Array>({
@@ -116,12 +140,13 @@ export function createViewer() {
           controller.enqueue(bytes.slice(0, half));
           await gate;
           if (signal?.aborted) controller.error(signal.reason);
+          else if (failAfterGate) controller.error(new Error('connection lost'));
           else { controller.enqueue(bytes.slice(half)); controller.close(); }
         },
       });
       return new Response(body, {
         status: 206,
-        headers: { 'Content-Range': `bytes 0-${bytes.byteLength - 1}/${bytes.byteLength}` },
+        headers: { 'Content-Range': `bytes 0-${bytes.byteLength - 1}/${bytes.byteLength}`, ...(noVersion ? {} : { ETag: '"v1"' }) },
       });
     },
     AbortController, Response, ReadableStream, Date,
@@ -133,9 +158,11 @@ export function createViewer() {
     engine: mupdf, renderTile,
   });
   // The modules viewer.ts imports, in dependency order, run as one script so tests can reach its globals.
-  const modules = ['coords', 'textSelection', 'pdfFetch', 'contextMenu']
+  const modules = ['coords', 'textSelection', 'partialPdf', 'pdfFetch', 'contextMenu']
     .map(name => readFileSync(`src/${name}.ts`, 'utf8').replace(/^import .*;\n/gm, '').replace(/^export /gm, ''))
-    .join('\n');
+    .join('\n')
+    // Tests set the threshold for progressive loading to their small fixtures.
+    .replace('const PROGRESSIVE_MIN_BYTES', 'let PROGRESSIVE_MIN_BYTES');
   let viewer = readFileSync('src/viewer.ts', 'utf8').replace(/^import .*;\n/gm, '');
   viewer = viewer.slice(0, viewer.lastIndexOf('(async () => {'));
   runInContext(transformSync(modules + '\n' + viewer, { loader: 'ts', target: 'es2022' }).code, context);
@@ -144,7 +171,7 @@ export function createViewer() {
   const statusEl = element('status');
   Object.defineProperty(statusEl, 'textContent', { set(text: string) { status.push(text); }, get() { return status.at(-1) ?? ''; } });
   return {
-    evaluate, element, window, document, messages, clipboard, frames, workerMessages, served, status, requests,
+    evaluate, element, window, document, messages, clipboard, frames, workerMessages, served, status, requests, rangeSignals,
     async finishThumbnailFetch(index: number) {
       thumbnailFetches[index]();
       for (let i = 0; i < 6; i++) await Promise.resolve();
