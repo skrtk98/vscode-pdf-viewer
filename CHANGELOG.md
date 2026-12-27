@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [1.3.0]
+
+Large PDFs show their first page sooner.
 
 ### Added
 - When you open a PDF of 4 MB or more, the first page appears before the whole file has loaded: the viewer reads the parts of the file that the page needs ahead of the rest. Search, text selection, links, the outline and thumbnails work once the whole file has loaded. When the PDF is rebuilt, the previous version stays in view until the new one has loaded, as before.
