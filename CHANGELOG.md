@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [1.2.1]
+
+Show Line in PDF finds the right spot more reliably.
 
 ### Fixed
 - **Show Line in PDF (SyncTeX)** no longer marks the first page of a paragraph that continues onto the next page when the cursor is on the line that ends it; it marks the paragraph's last line.
