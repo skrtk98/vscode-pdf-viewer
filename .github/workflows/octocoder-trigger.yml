@@ -1,5 +1,6 @@
 # 対象リポジトリの .github/workflows/ に置く。
-# issue にラベル agent:run が付いたら、octocoder リポジトリのワークフローを起動する。
+# issue にラベル agent:run か agent:plan が付いたら、octocoder リポジトリのワークフローを起動する。
+# octocoder が作った子 issue が閉じたときも起動し、それを待っていた子 issue に着手させる。
 # 必要なもの（対象リポジトリの Settings → Secrets and variables → Actions）：
 #   secret OCTOCODER_DISPATCH_TOKEN：octocoder リポジトリだけに Actions: Read and write を与えた fine-grained PAT
 # 信頼判定は octocoder 側で改めて行う。ここではラベル名だけを見る。
@@ -7,13 +8,16 @@ name: octocoder trigger
 
 on:
   issues:
-    types: [labeled]
+    types: [labeled, closed]
 
 permissions: {}
 
 jobs:
   dispatch:
-    if: github.event.label.name == 'agent:run'
+    if: >-
+      github.event.action == 'closed' && github.event.issue.user.login == 'octocoderapp[bot]'
+      || github.event.action == 'labeled'
+      && (github.event.label.name == 'agent:run' || github.event.label.name == 'agent:plan')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

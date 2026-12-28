@@ -1,5 +1,5 @@
 name: 開発指示（AI）
-description: octocoder（Claude Code）に作業させる開発指示
+description: octocoder に作業させる開発指示（agent:run で実装、agent:plan で子 issue に分割）
 body:
   - type: textarea
     id: goal
