@@ -1,0 +1,30 @@
+name: 開発指示（AI）
+description: octocoder（Claude Code）に作業させる開発指示
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目的
+      description: 何を実現したいか、なぜ必要か
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 受け入れ条件
+      description: 完了と判断できる条件を箇条書きで（テストで確かめられる形が望ましい）
+      placeholder: |
+        - [ ] 〜のとき〜になる
+        - [ ] 既存のテストがすべて通る
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 範囲外・制約
+      description: やってほしくないこと、触ってほしくないファイル、使ってよいライブラリなど
+  - type: textarea
+    id: notes
+    attributes:
+      label: 参考情報
+      description: 関連する Discussion、issue、ドキュメントへのリンクなど
