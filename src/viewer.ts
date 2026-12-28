@@ -3,7 +3,7 @@ import { renderTile } from './raster';
 import { createPageTransform, tileTransform, transformPoint, canvasPointToPage, PageTransform, Matrix, buildOutlineTree, OutlineNode } from './coords';
 import { CharInfo, findClosestChar, computeSelectionQuads, extractSelectedText, expandWordAtChar } from './textSelection';
 import { toBytes, fetchPdf } from './pdfFetch';
-import { PartialFile, fetchRange, untilComplete } from './partialPdf';
+import { PartialFile, RangesUnsupported, fetchRange, untilComplete } from './partialPdf';
 import { showContextMenu } from './contextMenu';
 
 declare global {
@@ -110,8 +110,13 @@ function getPageSText(pageIndex: number): MupdfTypes.StructuredText | null {
  * @returns Flat array of characters in document order.
  */
 function buildCharList(pageIndex: number): CharInfo[] {
+  if (!doc) return preview?.chars.get(pageIndex) ?? [];
   const stext = getPageSText(pageIndex);
-  if (!stext) return [];
+  return stext ? charsOf(stext) : [];
+}
+
+/** Every character of a page's structured text, in document order. */
+function charsOf(stext: MupdfTypes.StructuredText): CharInfo[] {
   const chars: CharInfo[] = [];
   let bi = 0, li = 0;
   stext.walk({
@@ -277,7 +282,13 @@ function getRotation(pageIndex = currentPage): number {
 function getPageDimensions(pageIndex: number): { width: number; height: number } {
   const cached = pageDimensionsCache.get(pageIndex);
   if (cached) return cached;
-  if (!doc) return { width: 612, height: 792 };
+  if (!doc) {
+    // In a preview, a page not read yet is assumed to be as large as the first one read.
+    const bounds = preview && (preview.bounds.get(pageIndex) ?? preview.bounds.values().next().value);
+    if (!bounds) return { width: 612, height: 792 };
+    const size = createPageTransform(mupdf!, bounds, 1, getRotation(pageIndex));
+    return { width: size.width, height: size.height };
+  }
   const page = doc.loadPage(pageIndex);
   const b = page.getBounds();
   page.destroy();
@@ -312,41 +323,62 @@ function pixmapImage(pixmap: MupdfTypes.Pixmap): ImageData {
  * highlights and syncs sidebar state.
  */
 function renderPage(): void {
-  if (!doc || !mupdf) return;
+  if (!doc || !mupdf) {
+    if (!preview) return;
+    // Another page's picture must not take clicks meant for this one.
+    if (!preview.shown?.startsWith(`${currentPage} `)) {
+      canvas.width = 0;
+      canvas.height = 0;
+      overlayCanvas.width = 0;
+      overlayCanvas.height = 0;
+      singleTransform = null;
+      preview.shown = null;
+    }
+    preview.wake();
+    return;
+  }
   // Single-page mode shows every page in the same place; the marker belongs to one of them.
   if (syncTexMarker && syncTexMarker.page !== currentPage) clearSyncTexMarker();
 
   const page = doc.loadPage(currentPage);
+  const raster = rasterSinglePage(page, currentPage);
+  page.destroy();
+  showSinglePage(raster);
+  updateOutlineHighlight();
+  syncThumbActive();
+}
+
+/** Rasterize a whole page for the single-page canvas. */
+function rasterSinglePage(page: MupdfTypes.Page, pageIndex: number) {
+  const engine = mupdf!;
   const b = page.getBounds();
-  const { width: displayW, height: displayH } = getPageDimensions(currentPage);
-  renderScale = clampRenderScale(computeRenderScale(), displayW, displayH);
-  const geometry = createPageTransform(mupdf, b, renderScale, getRotation());
-  const matrix = geometry.matrix;
-
-  const pixmap = page.toPixmap(matrix, mupdf.ColorSpace.DeviceRGB, false);
+  const { width: displayW, height: displayH } = getPageDimensions(pageIndex);
+  const rs = clampRenderScale(computeRenderScale(), displayW, displayH);
+  const geometry = createPageTransform(engine, b, rs, getRotation(pageIndex));
+  const pixmap = page.toPixmap(geometry.matrix, engine.ColorSpace.DeviceRGB, false);
   const image = pixmapImage(pixmap);
-  const pw = image.width;
-  const ph = image.height;
-  singleTransform = tileTransform(mupdf, geometry, pixmap.getBounds() as MupdfTypes.Rect);
+  const transform = tileTransform(engine, geometry, pixmap.getBounds() as MupdfTypes.Rect);
+  pixmap.destroy();
+  return { image, transform, renderScale: rs, displayW, displayH };
+}
 
-  canvas.width = pw;
-  canvas.height = ph;
+/** Put a page from {@link rasterSinglePage} on the single-page canvas. */
+function showSinglePage({ image, transform, renderScale: rs, displayW, displayH }: ReturnType<typeof rasterSinglePage>): void {
+  renderScale = rs;
+  singleTransform = transform;
+
+  canvas.width = image.width;
+  canvas.height = image.height;
   canvas.style.width = `${Math.round(displayW * scale)}px`;
   canvas.style.height = `${Math.round(displayH * scale)}px`;
 
-  overlayCanvas.width = pw;
-  overlayCanvas.height = ph;
+  overlayCanvas.width = image.width;
+  overlayCanvas.height = image.height;
   overlayCanvas.style.width = canvas.style.width;
   overlayCanvas.style.height = canvas.style.height;
 
   ctx.putImageData(image, 0, 0);
-
-  pixmap.destroy();
-  page.destroy();
-
   drawHighlights();
-  updateOutlineHighlight();
-  syncThumbActive();
 }
 
 /**
@@ -476,13 +508,13 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
       }
     }
 
-    // A selection belongs to the old document, including deferred drag painting.
-    if (rafHandle !== null) { cancelAnimationFrame(rafHandle); rafHandle = null; }
-    isDragging = false;
-    selectionPageChars = [];
-    selectionStartIdx = -1;
-    selectionEndIdx = -1;
-    selectionPage = 0;
+    // A preview shows these same bytes: its selection, zoom and position carry over.
+    const previewed = preview !== null;
+    // Page sizes in a preview are partly guesses, so remember a place on a page, not a scroll offset.
+    const anchor = previewed && viewMode === 'scroll' && canvasContainer.scrollTop > 0 ? scrollAnchor() : null;
+    preview = null;
+    // Otherwise a selection belongs to the old document, including deferred drag painting.
+    if (!previewed) resetSelection();
 
     clearSyncTexMarker();
     doc = newDoc;
@@ -498,7 +530,7 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
     stextCache.clear();
 
     const zoom = defaultSettings.defaultZoom;
-    if (!hasLoadedDocument && zoom && zoom > 0) {
+    if (!hasLoadedDocument && !previewed && zoom && zoom > 0) {
       scale = zoom;
       zoomInput.value = `${Math.round(scale * 100)}%`;
     }
@@ -529,6 +561,7 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
     if (viewMode === 'scroll') {
       const savedScrollTop = canvasContainer.scrollTop;
       buildScrollContainer(savedScrollTop > 0 ? savedScrollTop : undefined);
+      if (anchor) restoreScrollAnchor(anchor);
     } else {
       renderPage();
     }
@@ -629,7 +662,7 @@ function updateOutlineHighlight(): void {
  * @param pageIndex - Target zero-based page index.
  */
 function goToPage(pageIndex: number): void {
-  if (!doc) return;
+  if (!doc && !preview) return;
   const clamped = Math.max(0, Math.min(totalPages - 1, pageIndex));
   currentPage = clamped;
   pageInput.value = String(clamped + 1);
@@ -638,6 +671,7 @@ function goToPage(pageIndex: number): void {
   } else {
     renderPage();
   }
+  preview?.wake();
 }
 
 /**
@@ -788,7 +822,7 @@ function setFitMode(mode: FitMode): void {
  * @param fn - The operation to execute (typically a scale change).
  */
 function withScrollAnchor(anchorViewportX: number, anchorViewportY: number, fn: () => void): void {
-  if (!doc) { fn(); return; }
+  if (!doc && !preview) { fn(); return; }
   const oldScale = scale;
 
   const containerRect = canvasContainer.getBoundingClientRect();
@@ -1223,7 +1257,7 @@ canvas.addEventListener('contextmenu', (e) => {
 });
 
 canvas.addEventListener('dblclick', async (e) => {
-  if (!doc) return;
+  if (!doc && !preview) return;
   const point = pointerToPage(currentPage, e);
   if (!point) return;
   await handleDoubleClick(currentPage, point.x, point.y, false);
@@ -1245,7 +1279,7 @@ scrollContainer.addEventListener('contextmenu', (e) => {
 });
 
 scrollContainer.addEventListener('dblclick', async (e) => {
-  if (!doc) return;
+  if (!doc && !preview) return;
   const wrapper = (e.target as HTMLElement).closest('.scroll-page') as HTMLElement | null;
   if (!wrapper) return;
   const pageIndex = parseInt(wrapper.dataset.page!);
@@ -1268,17 +1302,24 @@ function handleLinkClick(pageIndex: number, e: MouseEvent): void {
   if (pt) followLinkAt(pageIndex, pt);
 }
 
-/** Return the URI of the link at a point in MuPDF page space, or `null` if there is none. */
-function findLinkAt(pageIndex: number, pt: { x: number; y: number }): { uri: string; external: boolean } | null {
-  if (!doc) return null;
+/** A link on a page; `page` is the destination of an internal link, resolved ahead for a preview. */
+interface PageLink { uri: string; external: boolean; page?: number }
+
+/** Whether a point is inside a rectangle given by any two opposite corners. */
+function rectContains(b: readonly number[], pt: { x: number; y: number }): boolean {
+  return pt.x >= Math.min(b[0], b[2]) && pt.x <= Math.max(b[0], b[2]) &&
+    pt.y >= Math.min(b[1], b[3]) && pt.y <= Math.max(b[1], b[3]);
+}
+
+/** Return the link at a point in MuPDF page space, or `null` if there is none. */
+function findLinkAt(pageIndex: number, pt: { x: number; y: number }): PageLink | null {
+  if (!doc) return preview?.links.get(pageIndex)?.find(link => rectContains(link.bounds, pt)) ?? null;
   const page = doc.loadPage(pageIndex);
   const links = page.getLinks();
   page.destroy();
   try {
     for (const link of links) {
-      const b = link.getBounds();
-      if (pt.x >= Math.min(b[0], b[2]) && pt.x <= Math.max(b[0], b[2]) &&
-          pt.y >= Math.min(b[1], b[3]) && pt.y <= Math.max(b[1], b[3])) {
+      if (rectContains(link.getBounds(), pt)) {
         return { uri: link.getURI(), external: link.isExternal() };
       }
     }
@@ -1291,9 +1332,13 @@ function findLinkAt(pageIndex: number, pt: { x: number; y: number }): { uri: str
 /** Follow the link at a point in MuPDF page space, if any. */
 function followLinkAt(pageIndex: number, pt: { x: number; y: number }): void {
   const link = findLinkAt(pageIndex, pt);
-  if (!link || !doc) return;
+  if (!link) return;
   if (link.external) {
     vscode.postMessage({ type: 'openExternal', url: link.uri });
+    return;
+  }
+  if (!doc) {
+    if (link.page !== undefined) goToPage(link.page);
     return;
   }
   try {
@@ -1638,6 +1683,7 @@ btnFitPage.addEventListener('click', () => {
 
 let resizeTimer: ReturnType<typeof setTimeout> | null = null;
 new ResizeObserver(() => {
+  preview?.wake();
   if (fitMode === 'none') return;
   if (resizeTimer) clearTimeout(resizeTimer);
   resizeTimer = setTimeout(applyFit, 50);
@@ -1739,7 +1785,8 @@ btnViewMode.title = 'Switch to single page view';
 sidebar.classList.add('hidden');
 
 canvasContainer.addEventListener('scroll', () => {
-  if (viewMode !== 'scroll' || !doc) return;
+  if (viewMode !== 'scroll' || (!doc && !preview)) return;
+  preview?.wake();
   const containerRect = canvasContainer.getBoundingClientRect();
   const midY = containerRect.top + containerRect.height / 2;
   let bestPage = currentPage;
@@ -1779,8 +1826,8 @@ function setViewMode(mode: ViewMode): void {
     canvasContainer.style.alignItems = 'flex-start';
     btnViewMode.classList.add('active');
     btnViewMode.title = 'Switch to single page view';
-    if (doc) buildScrollContainer();
-    else redrawPreview?.();
+    if (doc || preview) buildScrollContainer();
+    preview?.wake();
   } else {
     scrollContainer.style.display = 'none';
     canvasWrapper.style.display = '';
@@ -1790,8 +1837,7 @@ function setViewMode(mode: ViewMode): void {
     renderedScrollPages.clear();
     btnViewMode.classList.remove('active');
     btnViewMode.title = 'Switch to scroll view';
-    if (doc) renderPage();
-    else redrawPreview?.();
+    renderPage();
   }
 }
 
@@ -1842,7 +1888,8 @@ function buildScrollContainer(restoreScrollTop?: number): void {
     scrollContainer.appendChild(wrapper);
   }
 
-  scrollObserver = new IntersectionObserver((entries) => {
+  // A preview draws from its own loop, one page at a time: see showPreview.
+  if (doc) scrollObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
       const el = entry.target as HTMLElement;
@@ -1854,7 +1901,7 @@ function buildScrollContainer(restoreScrollTop?: number): void {
   }, { root: canvasContainer, rootMargin: '400px' });
 
   for (const child of scrollContainer.children) {
-    scrollObserver.observe(child as Element);
+    scrollObserver?.observe(child as Element);
   }
   if (restoreScrollTop !== undefined) {
     canvasContainer.scrollTop = restoreScrollTop;
@@ -1874,11 +1921,25 @@ function buildScrollContainer(restoreScrollTop?: number): void {
  * @param pageIndex - Zero-based page index to render.
  */
 function renderScrollPage(pageIndex: number): void {
-  if (!doc || !mupdf) return;
-  const wrapper = scrollContainer.querySelector<HTMLElement>(`[data-page="${pageIndex}"]`);
-  if (!wrapper) return;
+  if (!doc || !mupdf) {
+    preview?.wake();
+    return;
+  }
+  if (!scrollContainer.querySelector<HTMLElement>(`[data-page="${pageIndex}"]`)) return;
 
   const page = doc.loadPage(pageIndex);
+  let raster: ReturnType<typeof rasterScrollTile>;
+  try {
+    raster = rasterScrollTile(page, pageIndex);
+  } finally {
+    page.destroy();
+  }
+  showScrollTile(pageIndex, raster);
+}
+
+/** Rasterize the tile of a page that {@link getScrollPageTileCSS} asks for. */
+function rasterScrollTile(page: MupdfTypes.Page, pageIndex: number) {
+  const engine = mupdf!;
   const b = page.getBounds();
   const { width: displayW, height: displayH } = getPageDimensions(pageIndex);
 
@@ -1893,7 +1954,7 @@ function renderScrollPage(pageIndex: number): void {
     (MAX_PIXMAP_DIM / tileCssH) * scale,
   );
 
-  const geometry = createPageTransform(mupdf, b, rs, getRotation(pageIndex));
+  const geometry = createPageTransform(engine, b, rs, getRotation(pageIndex));
   const matrix = geometry.matrix;
 
   const devScale = rs / scale;
@@ -1904,13 +1965,18 @@ function renderScrollPage(pageIndex: number): void {
     Math.ceil( tileCSS.bottom * devScale),
   ];
 
-  let pixels: ReturnType<typeof renderTile>;
-  try {
-    pixels = renderTile(mupdf, page, matrix, tileDevBbox);
-  } finally {
-    page.destroy();
-  }
-  scrollTransforms.set(pageIndex, tileTransform(mupdf, geometry, tileDevBbox));
+  const pixels = renderTile(engine, page, matrix, tileDevBbox);
+  return { pixels, transform: tileTransform(engine, geometry, tileDevBbox), tileCSS, displayW, displayH };
+}
+
+/** Put a tile from {@link rasterScrollTile} on its page and record what it covers. */
+function showScrollTile(pageIndex: number, raster: ReturnType<typeof rasterScrollTile>): void {
+  const wrapper = scrollContainer.querySelector<HTMLElement>(`[data-page="${pageIndex}"]`);
+  if (!wrapper) return;
+  const { pixels, transform, tileCSS, displayW, displayH } = raster;
+  const tileCssW = tileCSS.right  - tileCSS.left;
+  const tileCssH = tileCSS.bottom - tileCSS.top;
+  scrollTransforms.set(pageIndex, transform);
   const { data: rgba, width: pw, height: ph } = pixels;
 
   const mc = wrapper.querySelector<HTMLCanvasElement>('.scroll-page-canvas')!;
@@ -1995,27 +2061,50 @@ function checkAndRetileOnScroll(): void {
   scrollTileTimer = null;
   if (!doc) return;
   for (const pageIndex of Array.from(renderedScrollPages)) {
-    const tileInfo = pageTiles.get(pageIndex);
-    if (!tileInfo) continue;
-    const wrapper = scrollContainer.querySelector<HTMLElement>(`[data-page="${pageIndex}"]`);
-    if (!wrapper) continue;
-    const { width: displayW, height: displayH } = getPageDimensions(pageIndex);
-    const containerRect = canvasContainer.getBoundingClientRect();
-    const wrapperRect   = wrapper.getBoundingClientRect();
-    const visLeft   = Math.max(0,             containerRect.left   - wrapperRect.left);
-    const visTop    = Math.max(0,             containerRect.top    - wrapperRect.top);
-    const visRight  = Math.min(displayW * scale, containerRect.right  - wrapperRect.left);
-    const visBottom = Math.min(displayH * scale, containerRect.bottom - wrapperRect.top);
-    if (visRight <= visLeft || visBottom <= visTop) continue;
-    if (visLeft   < tileInfo.cssLeft   ||
-        visTop    < tileInfo.cssTop    ||
-        visRight  > tileInfo.cssRight  ||
-        visBottom > tileInfo.cssBottom) {
+    if (!tileCovers(pageIndex)) {
       renderedScrollPages.delete(pageIndex);
       pageTiles.delete(pageIndex);
       renderScrollPage(pageIndex);
     }
   }
+}
+
+/** Whether a drawn page's tile still covers the part of the page in view. */
+function tileCovers(pageIndex: number): boolean {
+  const tileInfo = pageTiles.get(pageIndex);
+  const wrapper = scrollContainer.querySelector<HTMLElement>(`[data-page="${pageIndex}"]`);
+  if (!tileInfo || !wrapper) return true;
+  const { width: displayW, height: displayH } = getPageDimensions(pageIndex);
+  const containerRect = canvasContainer.getBoundingClientRect();
+  const wrapperRect   = wrapper.getBoundingClientRect();
+  const visLeft   = Math.max(0,             containerRect.left   - wrapperRect.left);
+  const visTop    = Math.max(0,             containerRect.top    - wrapperRect.top);
+  const visRight  = Math.min(displayW * scale, containerRect.right  - wrapperRect.left);
+  const visBottom = Math.min(displayH * scale, containerRect.bottom - wrapperRect.top);
+  if (visRight <= visLeft || visBottom <= visTop) return true;
+  return visLeft   >= tileInfo.cssLeft  &&
+         visTop    >= tileInfo.cssTop   &&
+         visRight  <= tileInfo.cssRight &&
+         visBottom <= tileInfo.cssBottom;
+}
+
+/** The page at the top of the view, and how far down that page the view starts. */
+function scrollAnchor(): { page: number; fraction: number } | null {
+  const top = canvasContainer.getBoundingClientRect().top;
+  for (const child of scrollContainer.children) {
+    const el = child as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom > top && rect.height) return { page: parseInt(el.dataset.page!), fraction: (top - rect.top) / rect.height };
+  }
+  return null;
+}
+
+/** Scroll so that the view starts where {@link scrollAnchor} found it. */
+function restoreScrollAnchor({ page, fraction }: { page: number; fraction: number }): void {
+  const wrapper = scrollContainer.querySelector<HTMLElement>(`[data-page="${page}"]`);
+  if (!wrapper) return;
+  const rect = wrapper.getBoundingClientRect();
+  canvasContainer.scrollTop += rect.top + fraction * rect.height - canvasContainer.getBoundingClientRect().top;
 }
 
 /**
@@ -2071,6 +2160,7 @@ function updateScrollModeZoom(): void {
         scrollObserver.observe(child as Element);
       }
     }
+    preview?.wake();
   }, 150);
 }
 
@@ -2086,17 +2176,61 @@ let loadAbort: AbortController | null = null;
 
 /** `loadGeneration` of the load whose preview may still draw; 0 when none. */
 let previewGeneration = 0;
-/** Redraws the running preview, for a switch of view mode. */
-let redrawPreview: (() => void) | null = null;
 /** Whether a preview is on screen with no document behind it. */
 let previewShown = false;
-/** Pages a preview draws in scroll mode at most. */
-const PREVIEW_MAX_PAGES = 4;
+/** Pages beyond the view that a preview draws ahead, as the scroll observer's margin. */
+const PREVIEW_MARGIN_CSS = 400;
+
+/**
+ * What the viewer knows of a file that is still downloading.  Event handlers
+ * read only this plain data: MuPDF reads of the partial file can fail until
+ * the missing bytes are fetched, so they happen in {@link showPreview} alone.
+ */
+interface Preview {
+  /** Bounds of the pages read so far. */
+  bounds: Map<number, MupdfTypes.Rect>;
+  /** Text of the pages drawn so far. */
+  chars: Map<number, CharInfo[]>;
+  /** Links of the pages drawn so far. */
+  links: Map<number, (PageLink & { bounds: number[] })[]>;
+  /** Page and settings of the picture on the single-page canvas. */
+  shown: string | null;
+  /** Look again for something to draw, after the view has changed. */
+  wake(): void;
+}
+
+/** The preview on screen, until the document opens or another load replaces it. */
+let preview: Preview | null = null;
+
+/** Forget the text selection, including deferred drag painting. */
+function resetSelection(): void {
+  if (rafHandle !== null) { cancelAnimationFrame(rafHandle); rafHandle = null; }
+  isDragging = false;
+  selectionPageChars = [];
+  selectionStartIdx = -1;
+  selectionEndIdx = -1;
+  selectionPage = 0;
+}
+
+/** Stop interacting with a preview.  Its pictures stay until something draws over them. */
+function endPreview(): void {
+  if (!preview) return;
+  preview = null;
+  resetSelection();
+  drawHighlights();
+  renderedScrollPages.clear();
+  pageTiles.clear();
+  scrollTransforms.clear();
+  singleTransform = null;
+  totalPages = 0;
+}
 
 /** Remove a preview whose file did not open, so it does not pass for the document. */
 function clearPreview(): void {
   if (!previewShown || doc) return;
   previewShown = false;
+  endPreview();
+  currentPage = 0;
   scrollContainer.innerHTML = '';
   canvas.width = 0;
   canvas.height = 0;
@@ -2106,12 +2240,31 @@ function clearPreview(): void {
   pageInput.value = '1';
 }
 
+/** Pages within `margin` CSS pixels of the view, in page order. */
+function pagesInView(margin: number): number[] {
+  if (viewMode === 'single') return [currentPage];
+  const view = canvasContainer.getBoundingClientRect();
+  const pages: number[] = [];
+  for (const child of scrollContainer.children) {
+    const el = child as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom > view.top - margin && rect.top < view.bottom + margin) pages.push(parseInt(el.dataset.page!));
+  }
+  return pages;
+}
+
+/** Everything that changes how a page is drawn, to tell an outdated picture. */
+function drawingSettings(pageIndex: number): string {
+  return `${pageIndex} ${viewMode} ${scale} ${getRotation(pageIndex)} ${computeRenderScale()}`;
+}
+
 /**
  * While a large PDF downloads for the first time, draw the pages in view as
- * soon as their bytes are in, fetching those bytes ahead of the download.
- * Nothing else works yet: when the full file arrives, {@link loadDocument}
- * opens it as usual and draws over the preview.  Any failure just leaves the
- * download to finish.
+ * soon as their bytes are in, fetching those bytes ahead of the download, and
+ * then read their text and links so they can be selected and followed.
+ * Search, the outline and thumbnails need the whole file: when it arrives,
+ * {@link loadDocument} opens it as usual and draws over the preview.  Any
+ * failure just leaves the download to finish.
  *
  * @param file - The download's buffer, filling in.
  * @param url - Webview resource URL of the PDF, for range requests.
@@ -2122,87 +2275,111 @@ async function showPreview(file: PartialFile, url: string, generation: number, s
   if (!mupdf) return;
   const engine = mupdf;
   const live = () => previewGeneration === generation && !doc && !signal.aborted;
-  const fetchBytes = (start: number, end: number) => fetchRange(url, file, start, end, signal);
+  // Once a range request is refused, only what has already arrived can be read.
+  let refused: RangesUnsupported | null = null;
+  const fetchBytes = async (start: number, end: number) => {
+    if (refused) throw refused;
+    try {
+      return await fetchRange(url, file, start, end, signal);
+    } catch (err) {
+      if (err instanceof RangesUnsupported) refused = err;
+      throw err;
+    }
+  };
   const run = <T>(attempt: () => T, discard: (result: T) => void = () => {}) =>
     untilComplete(file, fetchBytes, attempt, discard, signal);
-  const zoom = defaultSettings.defaultZoom;
-  const viewScale = zoom && zoom > 0 ? zoom : scale;
-  const resolution = viewScale * dpr * ((defaultSettings.renderResolution ?? 96) / 96);
   let previewDoc: MupdfTypes.Document | null = null;
-  let redraw: (() => void) | null = null;
 
-  /**
-   * Render part of a page as {@link renderScrollPage} does: the top-left
-   * `cssWidth` × `cssHeight` CSS pixels, or the whole page when omitted.
-   */
-  const renderOne = (opened: MupdfTypes.Document, pageIndex: number, cssWidth = Infinity, cssHeight = Infinity) => run(() => {
+  /** Run an operation on one page, fetching what it reads. */
+  const onPage = <T>(opened: MupdfTypes.Document, pageIndex: number, read: (page: MupdfTypes.Page) => T) => run(() => {
     const page = opened.loadPage(pageIndex);
     try {
-      const bounds = page.getBounds();
-      const size = createPageTransform(engine, bounds, 1, getRotation(pageIndex));
-      const width = Math.round(size.width * viewScale);
-      const height = Math.round(size.height * viewScale);
-      const tileCssW = Math.min(width, cssWidth);
-      const tileCssH = Math.min(height, cssHeight);
-      const rs = Math.min(clampRenderScale(resolution, size.width, size.height),
-        (MAX_PIXMAP_DIM / tileCssW) * viewScale, (MAX_PIXMAP_DIM / tileCssH) * viewScale);
-      const geometry = createPageTransform(engine, bounds, rs, getRotation(pageIndex));
-      const devScale = rs / viewScale;
-      const pixels = renderTile(engine, page, geometry.matrix,
-        [0, 0, Math.ceil(tileCssW * devScale), Math.ceil(tileCssH * devScale)]);
-      return { width, height, tileCssW, tileCssH, image: new ImageData(pixels.data, pixels.width, pixels.height) };
+      return read(page);
     } finally {
       page.destroy();
     }
   });
 
-  let drawing = 0;
-  const draw = async (opened: MupdfTypes.Document, count: number) => {
-    const token = ++drawing;
-    const current = () => live() && token === drawing;
-    const mode = viewMode;
-    if (mode === 'single') {
-      const { width, height, image } = await renderOne(opened, 0);
-      if (!current() || viewMode !== mode) return;
-      canvas.width = image.width;
-      canvas.height = image.height;
-      canvas.style.width = `${width}px`;
-      canvas.style.height = `${height}px`;
-      overlayCanvas.width = image.width;
-      overlayCanvas.height = image.height;
-      overlayCanvas.style.width = canvas.style.width;
-      overlayCanvas.style.height = canvas.style.height;
-      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-      ctx.putImageData(image, 0, 0);
-      previewShown = true;
-      return;
+  const draw = async (opened: MupdfTypes.Document, state: Preview, pageIndex: number) => {
+    const current = () => live() && preview === state;
+    if (!state.bounds.has(pageIndex)) {
+      const bounds = await onPage(opened, pageIndex, page => page.getBounds());
+      if (!current()) return;
+      state.bounds.set(pageIndex, bounds);
+      const wrapper = scrollContainer.querySelector<HTMLElement>(`[data-page="${pageIndex}"]`);
+      if (wrapper) {
+        const { width, height } = getPageDimensions(pageIndex);
+        wrapper.style.width = `${Math.round(width * scale)}px`;
+        wrapper.style.height = `${Math.round(height * scale)}px`;
+      }
     }
-    let filled = 0;
-    for (let pageIndex = 0; pageIndex < Math.min(count, PREVIEW_MAX_PAGES) && filled < canvasContainer.clientHeight; pageIndex++) {
-      // Only what is in view plus a margin, as in renderScrollPage: high zoom levels make whole pages huge.
-      const { width, height, tileCssW, tileCssH, image } = await renderOne(opened, pageIndex,
-        canvasContainer.clientWidth + TILE_MARGIN_CSS, canvasContainer.clientHeight - filled + TILE_MARGIN_CSS);
-      if (!current() || viewMode !== mode) return;
-      if (pageIndex === 0) scrollContainer.innerHTML = '';
-      // No data-page: the scroll-mode handlers look for that and leave these alone.
-      const wrapper = document.createElement('div');
-      wrapper.className = 'scroll-page';
-      wrapper.style.width = `${width}px`;
-      wrapper.style.height = `${height}px`;
-      const pageCanvas = document.createElement('canvas');
-      pageCanvas.className = 'scroll-page-canvas';
-      pageCanvas.width = image.width;
-      pageCanvas.height = image.height;
-      pageCanvas.style.position = 'absolute';
-      pageCanvas.style.left = '0px'; pageCanvas.style.top = '0px';
-      pageCanvas.style.width = `${Math.round(tileCssW)}px`;
-      pageCanvas.style.height = `${Math.round(tileCssH)}px`;
-      pageCanvas.getContext('2d')!.putImageData(image, 0, 0);
-      wrapper.appendChild(pageCanvas);
-      scrollContainer.appendChild(wrapper);
-      previewShown = true;
-      filled += height;
+    const settings = drawingSettings(pageIndex);
+    // Zoom, rotation, view mode or page may change while bytes are fetched.
+    const outdated = () => !current() || drawingSettings(pageIndex) !== settings;
+    if (viewMode === 'single') {
+      const raster = await onPage(opened, pageIndex, page => rasterSinglePage(page, pageIndex));
+      if (outdated() || currentPage !== pageIndex) return;
+      state.shown = settings;
+      showSinglePage(raster);
+    } else {
+      const raster = await onPage(opened, pageIndex, page => rasterScrollTile(page, pageIndex));
+      if (!outdated()) showScrollTile(pageIndex, raster);
     }
+  };
+
+  const readText = async (opened: MupdfTypes.Document, state: Preview, pageIndex: number) => {
+    const chars = await onPage(opened, pageIndex, page => {
+      const stext = page.toStructuredText('preserve-whitespace');
+      try {
+        return charsOf(stext);
+      } finally {
+        stext.destroy();
+      }
+    });
+    state.chars.set(pageIndex, chars);
+  };
+
+  const readLinks = async (opened: MupdfTypes.Document, state: Preview, pageIndex: number) => {
+    const links = await onPage(opened, pageIndex, page => page.getLinks().map(link => {
+      try {
+        const uri = link.getURI();
+        const external = link.isExternal();
+        let destination: number | undefined;
+        if (!external) {
+          try {
+            destination = opened.resolveLinkDestination(uri).page;
+          } catch (_e) {
+            const match = uri.match(/#page=(\d+)/i);
+            if (match) destination = parseInt(match[1]) - 1;
+          }
+        }
+        return { bounds: [...link.getBounds()], uri, external, page: destination };
+      } finally {
+        link.destroy();
+      }
+    }));
+    state.links.set(pageIndex, links);
+  };
+
+  /** Steps that failed for a reason other than missing bytes; not tried again. */
+  const failed = new Set<string>();
+  /** The most useful thing to do now: what is in view first, and its picture before its text. */
+  const nextStep = (opened: MupdfTypes.Document, state: Preview) => {
+    for (const margin of [0, PREVIEW_MARGIN_CSS]) {
+      const pages = pagesInView(margin);
+      const drawn = (i: number) => viewMode === 'single'
+        ? state.shown === drawingSettings(i)
+        : renderedScrollPages.has(i) && tileCovers(i);
+      for (const i of pages) {
+        const key = `draw ${drawingSettings(i)}`;
+        if (!drawn(i) && !failed.has(key)) return { key, run: () => draw(opened, state, i) };
+      }
+      for (const i of pages.filter(drawn)) {
+        if (!state.chars.has(i) && !failed.has(`text ${i}`)) return { key: `text ${i}`, run: () => readText(opened, state, i) };
+        if (!state.links.has(i) && !failed.has(`links ${i}`)) return { key: `links ${i}`, run: () => readLinks(opened, state, i) };
+      }
+    }
+    return null;
   };
 
   try {
@@ -2218,20 +2395,55 @@ async function showPreview(file: PartialFile, url: string, generation: number, s
     if (!live() || opened.needsPassword()) return;
     const count = await run(() => opened.countPages());
     if (!live() || count === 0) return;
-    pageCount.textContent = String(count);
-    pageInput.value = '1';
-    const failed = (err: unknown) => {
-      if (!signal.aborted) console.warn('[pdf-viewer] Preview stopped; waiting for the full download:', err);
+    const first = Math.min(currentPage, count - 1);
+    const bounds = await onPage(opened, first, page => page.getBounds());
+    if (!live()) return;
+
+    let changed = false;
+    let resume: (() => void) | null = null;
+    const state: Preview = {
+      bounds: new Map([[first, bounds]]), chars: new Map(), links: new Map(), shown: null,
+      wake: () => { changed = true; resume?.(); },
     };
-    redraw = () => { if (live()) draw(opened, count).catch(failed); };
-    redrawPreview = redraw;
-    await draw(opened, count);
-    // Keep the document for a redraw until the download ends.
-    if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    // Set here rather than on open, so that zooming the preview lasts.
+    const zoom = defaultSettings.defaultZoom;
+    if (zoom && zoom > 0) {
+      scale = zoom;
+      zoomInput.value = `${Math.round(scale * 100)}%`;
+    }
+    preview = state;
+    previewShown = true;
+    totalPages = count;
+    currentPage = first;
+    pageInput.max = String(count);
+    pageInput.value = String(first + 1);
+    pageCount.textContent = String(count);
+    if (viewMode === 'scroll') buildScrollContainer();
+    else renderPage();
+
+    signal.addEventListener('abort', state.wake, { once: true });
+    while (live() && preview === state) {
+      changed = false;
+      const step = nextStep(opened, state);
+      if (!step) {
+        if (!changed) await new Promise<void>(resolve => { resume = resolve; });
+        resume = null;
+        continue;
+      }
+      try {
+        await step.run();
+        // With the bytes at hand, a step never leaves the microtask queue: let the page paint and take input.
+        await new Promise(resolve => setTimeout(resolve, 0));
+      } catch (err) {
+        if (signal.aborted) throw err;
+        // The loop goes on: pages whose bytes are in can still be redrawn and read.
+        failed.add(step.key);
+        console.warn(`[pdf-viewer] Preview could not ${step.key}:`, err);
+      }
+    }
   } catch (err) {
     if (!signal.aborted) console.warn('[pdf-viewer] Preview stopped; waiting for the full download:', err);
   } finally {
-    if (redraw && redrawPreview === redraw) redrawPreview = null;
     previewDoc?.destroy();
   }
 }
@@ -2254,6 +2466,8 @@ async function handleLoad(msg: any): Promise<void> {
   loadAbort = null;
   // A password entered for the previous file version must not open this one.
   pendingPassword = null;
+  // Nor may the preview of the previous version answer clicks while this one loads.
+  endPreview();
 
   let data: Uint8Array;
   if (typeof msg.url === 'string') {

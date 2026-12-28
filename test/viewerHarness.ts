@@ -29,6 +29,8 @@ export function createViewer() {
   const idle = new Map<number, (deadline: { timeRemaining(): number }) => void>();
   const frames = new Map<number, () => void>();
   let nextId = 0;
+  /** Whether scroll pages are placed one below another, instead of all sharing one rectangle. */
+  let laidOut = false;
   class Element {
     style: Record<string, any> = { setProperty(name: string, value: string) { this[name] = value; } };
     dataset: Record<string, string> = {};
@@ -67,7 +69,25 @@ export function createViewer() {
     set innerHTML(_: string) { this.children = []; }
     appendChild(child: Element) { this.children.push(child); child.parent = this; }
     getContext() { return this.context; }
-    getBoundingClientRect() { return { ...this.rect, right: this.rect.left + this.rect.width, bottom: this.rect.top + this.rect.height }; }
+    getBoundingClientRect() {
+      const rect = laidOut ? this.layoutRect() : this.rect;
+      return { ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height };
+    }
+    layoutRect(): { left: number; top: number; width: number; height: number } {
+      const px = (value: string | undefined) => parseFloat(value ?? '') || 0;
+      const scroller = element('canvas-container');
+      if (this === scroller) return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight };
+      if (this.className === 'scroll-page') {
+        const before = this.parent!.children.slice(0, this.parent!.children.indexOf(this));
+        const top = before.reduce((sum, page) => sum + px(page.style.height), 0) - scroller.scrollTop;
+        return { left: 0, top, width: px(this.style.width), height: px(this.style.height) };
+      }
+      if (this.className === 'scroll-page-canvas') {
+        const page = this.parent!.layoutRect();
+        return { left: page.left + px(this.style.left), top: page.top + px(this.style.top), width: px(this.style.width), height: px(this.style.height) };
+      }
+      return this.rect;
+    }
     addEventListener(type: string, listener: Function) { (this.listeners[type] ??= []).push(listener); }
     async dispatch(type: string, event: any = {}) {
       for (const listener of this.listeners[type] ?? []) await listener({ target: this, button: 0, preventDefault() {}, ...event });
@@ -171,6 +191,7 @@ export function createViewer() {
   const statusEl = element('status');
   Object.defineProperty(statusEl, 'textContent', { set(text: string) { status.push(text); }, get() { return status.at(-1) ?? ''; } });
   return {
+    layoutPages() { laidOut = true; },
     evaluate, element, window, document, messages, clipboard, frames, workerMessages, served, status, requests, rangeSignals,
     async finishThumbnailFetch(index: number) {
       thumbnailFetches[index]();
