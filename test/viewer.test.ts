@@ -502,6 +502,111 @@ describe('progressive loading', () => {
     await load;
   });
 
+  /** Start loading with the download held, and wait for the preview's first page. */
+  const startPreview = async (extra: Record<string, unknown> = {}) => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0, ...extra });
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children.length > 0);
+    return { v: viewer, load, container, finish: async () => { slow.open(); await load; } };
+  };
+  /** Wait out the preview's redraw delay and the fetches of the redraw. */
+  const redrawn = async (done: () => boolean) => {
+    await new Promise(r => setTimeout(r, 150));
+    await settle(done);
+  };
+  const tileOf = (wrapper: any) => {
+    const { left, top, width, height } = wrapper.children[0].style;
+    return [left, top, width, height].map(parseFloat);
+  };
+
+  it('draws the part scrolled into view during a preview', async () => {
+    const { v, container, finish } = await startPreview({ defaultZoom: 8 });
+    const wrapper = container.children[0];
+    const scroller = v.element('canvas-container');
+    scroller.scrollLeft = 2000;
+    scroller.scrollTop = 3000;
+    await scroller.dispatch('scroll');
+    await redrawn(() => tileOf(wrapper)[0] > 0);
+    expect(container.children).toHaveLength(1);
+    expect(container.children[0]).toBe(wrapper);
+    expect(tileOf(wrapper)).toEqual([1400, 2400, 2000, 1800]);
+    const canvas = wrapper.children[0];
+    expect([canvas.image.width, canvas.image.height]).toEqual([2000, 1800]);
+    await finish();
+  });
+
+  it('adds the next page when the preview is scrolled to the end of the last one', async () => {
+    const { v, container, finish } = await startPreview();
+    expect(container.children).toHaveLength(1);
+    const scroller = v.element('canvas-container');
+    scroller.scrollTop = 792 + 32 - 600;
+    await scroller.dispatch('scroll');
+    await redrawn(() => container.children.length > 1);
+    expect(container.children).toHaveLength(2);
+    expect(container.children[1].children[0].image).toBeDefined();
+    await finish();
+  });
+
+  it('redraws a page that a wider next page moves sideways', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:mixed', { bytes: bigPdf(30, 400, page => page ? 792 : 612), gate: slow.promise });
+    const load = viewer.loadUrl('pdf:mixed', { loadId: 0, defaultZoom: 8 });
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children.length > 0);
+    const scroller = viewer.element('canvas-container');
+    // The bottom right corner of the first page, where the second one comes into view.
+    scroller.scrollLeft = 612 * 8 - 800;
+    scroller.scrollTop = 792 * 8 + 32 - 600;
+    await scroller.dispatch('scroll');
+    await redrawn(() => container.children.length > 1);
+    // The first page is now centred 720 pixels further right.
+    await redrawn(() => tileOf(container.children[0])[0] === 2776);
+    expect(tileOf(container.children[0])[0]).toBe(612 * 8 - 800 - 720 - 600);
+    slow.open();
+    await load;
+  });
+
+  it('still draws the preview when the zoom changes while the first page is being drawn', async () => {
+    viewer = createViewer();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    viewer.evaluate(`{
+      const render = renderTile;
+      let zoomed = false;
+      renderTile = (...args) => {
+        if (!zoomed) { zoomed = true; setScale(2); }
+        return render(...args);
+      };
+    }`);
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    const container = viewer.element('scroll-container');
+    await settle(() => viewer!.evaluate('previewTimer !== null'));
+    await redrawn(() => container.children.length > 0);
+    expect(container.children[0].style.width).toBe(`${612 * 2}px`);
+    slow.open();
+    await load;
+  });
+
+  it('redraws the preview at a new zoom level and keeps that level when the file opens', async () => {
+    const { v, container, finish } = await startPreview({ defaultZoom: 1 });
+    const wrapper = container.children[0];
+    v.evaluate('setScale(8);');
+    // Stretched at once, then drawn again.
+    expect(wrapper.style.width).toBe(`${612 * 8}px`);
+    await redrawn(() => wrapper.children[0].width === 1400);
+    expect([wrapper.children[0].width, wrapper.children[0].height]).toEqual([1400, 1200]);
+    await finish();
+    expect(v.evaluate('scale')).toBe(8);
+    expect(container.children[0].style.width).toBe(`${612 * 8}px`);
+  });
+
   it('cancels its range requests when the download finishes first', async () => {
     viewer = createViewer();
     viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
