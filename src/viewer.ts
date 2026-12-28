@@ -1,7 +1,7 @@
 import type * as MupdfTypes from 'mupdf';
 import { renderTile } from './raster';
 import { createPageTransform, tileTransform, transformPoint, canvasPointToPage, PageTransform, Matrix, buildOutlineTree, OutlineNode } from './coords';
-import { CharInfo, findClosestChar, computeSelectionQuads, extractSelectedText, expandWordAtChar } from './textSelection';
+import { CharInfo, findClosestChar, findCharAt, computeSelectionQuads, extractSelectedText, expandWordAtChar } from './textSelection';
 import { toBytes, fetchPdf } from './pdfFetch';
 import { PartialFile, fetchRange, untilComplete } from './partialPdf';
 import { showContextMenu } from './contextMenu';
@@ -1190,7 +1190,7 @@ async function handleDoubleClick(
   isScrollMode: boolean,
 ): Promise<void> {
   const chars = buildCharList(pageIndex);
-  const idx = findClosestChar(chars, devX, devY);
+  const idx = findCharAt(chars, devX, devY);
   if (idx < 0) return;
   const [lo, hi] = expandWordAtChar(chars, idx);
   if (lo < 0) return;

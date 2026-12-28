@@ -589,6 +589,31 @@ describe('document selection lifecycle', () => {
     expect(viewer.clipboard).toEqual(['Hello']);
     expect(viewer.element('search-overlay').fills).toEqual([]);
   });
+  for (const mode of ['single', 'scroll']) {
+    it(`selects a word from its edge but nothing from a space in ${mode} mode`, async () => {
+      viewer = createViewer();
+      viewer.evaluate(`viewMode = '${mode}';`);
+      await viewer.load('searchable');
+      viewer.evaluate(mode === 'scroll' ? 'renderScrollPage(0)' : 'renderPage()');
+      const root = viewer.element(mode === 'single' ? 'pdf-canvas' : 'scroll-container');
+      const target = mode === 'single' ? root : root.querySelector('[data-page="0"]')!.querySelector('.scroll-page-canvas')!;
+      const geometry = mode === 'single' ? 'singleTransform' : 'scrollTransforms.get(0)';
+      // Double-click a fraction of the way across a character of "Hello World".
+      const dblclick = async (index: number, fraction: number) => {
+        const point = viewer!.evaluate(`{ const q = buildCharList(0)[${index}].quad;
+          transformPoint(${geometry}.matrix, q[0] + (q[2] - q[0]) * ${fraction}, (q[1] + q[5]) / 2) }`);
+        await root.dispatch('dblclick', { target, clientX: point.x * target.rect.width / target.width, clientY: point.y * target.rect.height / target.height });
+        await viewer!.evaluate('copySelection()');
+      };
+      await dblclick(5, 0.5);
+      expect(viewer.clipboard).toEqual([]);
+      await dblclick(6, 0.05);
+      expect(viewer.clipboard).toEqual(['World']);
+      // A space leaves the existing selection alone.
+      await dblclick(5, 0.5);
+      expect(viewer.clipboard).toEqual(['World', 'World']);
+    });
+  }
   it('does not paint a previous page selection on the next single page', async () => {
     viewer = createViewer();
     viewer.evaluate("viewMode = 'single';");

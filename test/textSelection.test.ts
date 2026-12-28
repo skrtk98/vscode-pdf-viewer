@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { CharInfo, findClosestChar, computeSelectionQuads, extractSelectedText, expandWordAtChar } from '../src/textSelection';
+import { CharInfo, findClosestChar, findCharAt, computeSelectionQuads, extractSelectedText, expandWordAtChar } from '../src/textSelection';
 
 /** Lay out one line of 10x10 glyphs, starting at x = 0 and y = `top`. */
 function line(text: string, blockIdx: number, lineIdx: number, top: number): CharInfo[] {
@@ -23,6 +23,39 @@ describe('findClosestChar', () => {
 
   it('returns -1 for an empty list', () => {
     expect(findClosestChar([], 0, 0)).toBe(-1);
+  });
+});
+
+describe('findCharAt', () => {
+  // A 20-wide letter, a 4-wide space and another 20-wide letter.
+  const chars: CharInfo[] = [['W', 0, 20], [' ', 20, 24], ['W', 24, 44]].map(([c, l, r]) => ({
+    quad: [+l, 0, +r, 0, +l, 10, +r, 10], c: String(c), blockIdx: 0, lineIdx: 0,
+  }));
+
+  it('prefers the character containing the point over a nearer centroid', () => {
+    expect(findClosestChar(chars, 19, 5)).toBe(1);
+    expect(findCharAt(chars, 19, 5)).toBe(0);
+    expect(findCharAt(chars, 25, 5)).toBe(2);
+    expect(findCharAt(chars, 22, 5)).toBe(1);
+  });
+
+  it('tests the rotated quad itself, not its bounding box', () => {
+    const turned = chars.map(ch => {
+      const quad = [...ch.quad] as CharInfo['quad'];
+      for (let i = 0; i < 8; i += 2) {
+        const [x, y] = [ch.quad[i], ch.quad[i + 1]];
+        quad[i] = (x - y) * Math.SQRT1_2;
+        quad[i + 1] = (x + y) * Math.SQRT1_2;
+      }
+      return { ...ch, quad };
+    });
+    // (19, 5) before the 45-degree turn: inside the first letter, also inside the space's bounding box.
+    expect(findCharAt(turned, 14 * Math.SQRT1_2, 24 * Math.SQRT1_2)).toBe(0);
+  });
+
+  it('falls back to the nearest character outside all quads', () => {
+    expect(findCharAt(chars, 500, 5)).toBe(2);
+    expect(findCharAt([], 0, 0)).toBe(-1);
   });
 });
 
@@ -66,6 +99,19 @@ describe('expandWordAtChar', () => {
     const chars = line('ab cdefg hi', 0, 0, 0);
     expect(expandWordAtChar(chars, 3)).toEqual([3, 7]);
     expect(expandWordAtChar(chars, 7)).toEqual([3, 7]);
+  });
+
+  it('returns [-1, -1] for a space between two words', () => {
+    const chars = line('ab cde fg', 0, 0, 0);
+    expect(expandWordAtChar(chars, 2)).toEqual([-1, -1]);
+    expect(expandWordAtChar(chars, 6)).toEqual([-1, -1]);
+  });
+
+  it('returns [-1, -1] for whitespace at the start and end of a line', () => {
+    const chars = [...line(' ab ', 0, 0, 0), ...line('\tcd\u00a0', 0, 1, 20)];
+    for (const idx of [0, 3, 4, 7]) expect(expandWordAtChar(chars, idx)).toEqual([-1, -1]);
+    expect(expandWordAtChar(chars, 1)).toEqual([1, 2]);
+    expect(expandWordAtChar(chars, 6)).toEqual([5, 6]);
   });
 
   it('expands up to the first and last characters of the list', () => {

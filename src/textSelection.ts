@@ -37,6 +37,37 @@ export function findClosestChar(chars: CharInfo[], devX: number, devY: number): 
   return best;
 }
 
+/** Whether a point lies inside a character quad, which may be rotated. */
+function quadContains(q: CharInfo['quad'], x: number, y: number): boolean {
+  // Corners in order around the outline: ul, ur, lr, ll.
+  const corners = [[q[0], q[1]], [q[2], q[3]], [q[6], q[7]], [q[4], q[5]]];
+  const sides = corners.map(([ax, ay], i) => {
+    const [bx, by] = corners[(i + 1) % 4];
+    return (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+  });
+  // Inside means on the same side of all four edges, whichever way they wind.
+  return sides.every(s => s >= 0) || sides.every(s => s <= 0);
+}
+
+/**
+ * Find the character under a MuPDF page point.
+ *
+ * Unlike {@link findClosestChar}, a character whose quad contains the point
+ * wins over a neighbour with a nearer centroid, so the edge of a wide letter
+ * does not resolve to the narrow space beside it, or the reverse.
+ *
+ * @param chars - Character list produced by {@link buildCharList}.
+ * @param devX - X position in MuPDF page coordinates.
+ * @param devY - Y position in MuPDF page coordinates.
+ * @returns Index into `chars` of the containing character (the one with the
+ * nearest centroid if several overlap), else the result of {@link findClosestChar}.
+ */
+export function findCharAt(chars: CharInfo[], devX: number, devY: number): number {
+  const inside = chars.flatMap((ch, i) => quadContains(ch.quad, devX, devY) ? [i] : []);
+  if (!inside.length) return findClosestChar(chars, devX, devY);
+  return inside[findClosestChar(inside.map(i => chars[i]), devX, devY)];
+}
+
 /**
  * Compute merged highlight quads for the current selection range.
  *
@@ -84,13 +115,15 @@ export function extractSelectedText(chars: CharInfo[], startIdx: number, endIdx:
  *
  * A "word" is a contiguous run of non-whitespace characters within the same
  * block and line.  Expansion does not cross line or block boundaries.
+ * A whitespace seed character belongs to no word.
  *
  * @param chars - Character list produced by {@link buildCharList}.
  * @param idx - The seed character index.
- * @returns `[lo, hi]` indices of the word, or `[-1, -1]` if `idx` is invalid.
+ * @returns `[lo, hi]` indices of the word, or `[-1, -1]` if `idx` is invalid
+ * or the character at `idx` is whitespace.
  */
 export function expandWordAtChar(chars: CharInfo[], idx: number): [number, number] {
-  if (idx < 0 || idx >= chars.length) return [-1, -1];
+  if (idx < 0 || idx >= chars.length || /\s/.test(chars[idx].c)) return [-1, -1];
   const { blockIdx, lineIdx } = chars[idx];
   let lo = idx, hi = idx;
   while (lo > 0 && chars[lo - 1].blockIdx === blockIdx && chars[lo - 1].lineIdx === lineIdx && !/\s/.test(chars[lo - 1].c)) lo--;
