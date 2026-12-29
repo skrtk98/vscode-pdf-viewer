@@ -76,6 +76,8 @@ let sidebarVisible = false;
 let thumbsSidebarVisible = false;
 let selectionPage = 0;
 let zoomDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+/** Whether the zoom was changed before the first document opened, which then keeps it. */
+let zoomChosen = false;
 const MAX_RENDER_SCALE = 8;
 const MAX_PIXMAP_DIM = 8192;
 const TILE_MARGIN_CSS = 600;
@@ -498,7 +500,7 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
     stextCache.clear();
 
     const zoom = defaultSettings.defaultZoom;
-    if (!hasLoadedDocument && zoom && zoom > 0) {
+    if (!hasLoadedDocument && !zoomChosen && zoom && zoom > 0) {
       scale = zoom;
       zoomInput.value = `${Math.round(scale * 100)}%`;
     }
@@ -711,7 +713,12 @@ function stepScale(dir: 1 | -1): void {
  */
 function applyScale(newScale: number, skipFitDetect = false): void {
   clearSyncTexMarker();
+  const oldScale = scale;
   scale = Math.max(0.05, Math.min(64,newScale));
+  if (!doc && scale !== oldScale) {
+    zoomChosen = true;
+    zoomPreview(scale / oldScale);
+  }
   zoomInput.value = `${Math.round(scale * 100)}%`;
   if (!skipFitDetect) {
     const fw = doc ? fitWidthScale() : -1;
@@ -788,7 +795,7 @@ function setFitMode(mode: FitMode): void {
  * @param fn - The operation to execute (typically a scale change).
  */
 function withScrollAnchor(anchorViewportX: number, anchorViewportY: number, fn: () => void): void {
-  if (!doc) { fn(); return; }
+  if (!doc && !previewShown) { fn(); return; }
   const oldScale = scale;
 
   const containerRect = canvasContainer.getBoundingClientRect();
@@ -1638,6 +1645,7 @@ btnFitPage.addEventListener('click', () => {
 
 let resizeTimer: ReturnType<typeof setTimeout> | null = null;
 new ResizeObserver(() => {
+  schedulePreviewRedraw();
   if (fitMode === 'none') return;
   if (resizeTimer) clearTimeout(resizeTimer);
   resizeTimer = setTimeout(applyFit, 50);
@@ -1739,7 +1747,8 @@ btnViewMode.title = 'Switch to single page view';
 sidebar.classList.add('hidden');
 
 canvasContainer.addEventListener('scroll', () => {
-  if (viewMode !== 'scroll' || !doc) return;
+  if (viewMode !== 'scroll') return;
+  if (!doc) { schedulePreviewRedraw(); return; }
   const containerRect = canvasContainer.getBoundingClientRect();
   const midY = containerRect.top + containerRect.height / 2;
   let bestPage = currentPage;
@@ -2086,8 +2095,9 @@ let loadAbort: AbortController | null = null;
 
 /** `loadGeneration` of the load whose preview may still draw; 0 when none. */
 let previewGeneration = 0;
-/** Redraws the running preview, for a switch of view mode. */
+/** Redraws what the running preview does not cover: after a scroll, zoom, resize or switch of view mode. */
 let redrawPreview: (() => void) | null = null;
+let previewTimer: ReturnType<typeof setTimeout> | null = null;
 /** Whether a preview is on screen with no document behind it. */
 let previewShown = false;
 /** Pages a preview draws in scroll mode at most. */
@@ -2106,10 +2116,40 @@ function clearPreview(): void {
   pageInput.value = '1';
 }
 
+/** Redraw the preview once scrolling, zooming or resizing pauses. */
+function schedulePreviewRedraw(): void {
+  if (!redrawPreview) return;
+  if (previewTimer) clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => { previewTimer = null; redrawPreview?.(); }, 100);
+}
+
+/**
+ * Stretch what the preview has drawn to a new zoom level until it is redrawn.
+ *
+ * @param ratio - New scale divided by the old one.
+ */
+function zoomPreview(ratio: number): void {
+  // Also before anything is shown: the page being drawn at the old zoom is discarded.
+  schedulePreviewRedraw();
+  if (!previewShown) return;
+  const stretch = (element: HTMLElement) => {
+    for (const property of ['left', 'top', 'width', 'height'] as const) {
+      const value = parseFloat(element.style[property]);
+      if (!Number.isNaN(value)) element.style[property] = `${value * ratio}px`;
+    }
+  };
+  stretch(canvas);
+  stretch(overlayCanvas);
+  for (const wrapper of scrollContainer.children) {
+    stretch(wrapper as HTMLElement);
+    for (const child of wrapper.children) stretch(child as HTMLElement);
+  }
+}
+
 /**
  * While a large PDF downloads for the first time, draw the pages in view as
  * soon as their bytes are in, fetching those bytes ahead of the download.
- * Nothing else works yet: when the full file arrives, {@link loadDocument}
+ * Scrolling and zooming draw what comes into view.  Nothing else works yet: when the full file arrives, {@link loadDocument}
  * opens it as usual and draws over the preview.  Any failure just leaves the
  * download to finish.
  *
@@ -2126,44 +2166,57 @@ async function showPreview(file: PartialFile, url: string, generation: number, s
   const run = <T>(attempt: () => T, discard: (result: T) => void = () => {}) =>
     untilComplete(file, fetchBytes, attempt, discard, signal);
   const zoom = defaultSettings.defaultZoom;
-  const viewScale = zoom && zoom > 0 ? zoom : scale;
-  const resolution = viewScale * dpr * ((defaultSettings.renderResolution ?? 96) / 96);
+  if (!zoomChosen && zoom && zoom > 0) {
+    scale = zoom;
+    zoomInput.value = `${Math.round(scale * 100)}%`;
+  }
   let previewDoc: MupdfTypes.Document | null = null;
   let redraw: (() => void) | null = null;
 
+  type Tile = { left: number; top: number; right: number; bottom: number };
+
   /**
-   * Render part of a page as {@link renderScrollPage} does: the top-left
-   * `cssWidth` × `cssHeight` CSS pixels, or the whole page when omitted.
+   * Render part of a page as {@link renderScrollPage} does.  `choose` gets the
+   * page's CSS size and returns the region to draw, or `null` to draw nothing.
    */
-  const renderOne = (opened: MupdfTypes.Document, pageIndex: number, cssWidth = Infinity, cssHeight = Infinity) => run(() => {
+  const renderOne = (opened: MupdfTypes.Document, pageIndex: number, choose: (width: number, height: number) => Tile | null) => run(() => {
     const page = opened.loadPage(pageIndex);
     try {
       const bounds = page.getBounds();
       const size = createPageTransform(engine, bounds, 1, getRotation(pageIndex));
-      const width = Math.round(size.width * viewScale);
-      const height = Math.round(size.height * viewScale);
-      const tileCssW = Math.min(width, cssWidth);
-      const tileCssH = Math.min(height, cssHeight);
-      const rs = Math.min(clampRenderScale(resolution, size.width, size.height),
-        (MAX_PIXMAP_DIM / tileCssW) * viewScale, (MAX_PIXMAP_DIM / tileCssH) * viewScale);
+      const width = Math.round(size.width * scale);
+      const height = Math.round(size.height * scale);
+      const tile = choose(width, height);
+      if (!tile) return { width, height, drawn: null };
+      const rs = Math.min(clampRenderScale(computeRenderScale(), size.width, size.height),
+        (MAX_PIXMAP_DIM / (tile.right - tile.left)) * scale, (MAX_PIXMAP_DIM / (tile.bottom - tile.top)) * scale);
       const geometry = createPageTransform(engine, bounds, rs, getRotation(pageIndex));
-      const devScale = rs / viewScale;
-      const pixels = renderTile(engine, page, geometry.matrix,
-        [0, 0, Math.ceil(tileCssW * devScale), Math.ceil(tileCssH * devScale)]);
-      return { width, height, tileCssW, tileCssH, image: new ImageData(pixels.data, pixels.width, pixels.height) };
+      const devScale = rs / scale;
+      const pixels = renderTile(engine, page, geometry.matrix, [
+        Math.floor(tile.left * devScale), Math.floor(tile.top * devScale),
+        Math.ceil(tile.right * devScale), Math.ceil(tile.bottom * devScale),
+      ]);
+      return { width, height, drawn: { tile, image: new ImageData(pixels.data, pixels.width, pixels.height) } };
     } finally {
       page.destroy();
     }
   });
 
-  let drawing = 0;
+  /** The scroll-mode pages drawn so far, and the tile each one holds. */
+  const pages: { wrapper: HTMLElement; canvas: HTMLCanvasElement; tile: Tile; width: number; scale: number }[] = [];
+  /** Scale of the page drawn in single-page mode. */
+  let singleScale: number | null = null;
+
+  /** Draw what is in view and not drawn yet.  Stops early if the view mode or zoom changes meanwhile. */
   const draw = async (opened: MupdfTypes.Document, count: number) => {
-    const token = ++drawing;
-    const current = () => live() && token === drawing;
     const mode = viewMode;
+    const drawScale = scale;
+    const current = () => live() && viewMode === mode && scale === drawScale;
     if (mode === 'single') {
-      const { width, height, image } = await renderOne(opened, 0);
-      if (!current() || viewMode !== mode) return;
+      if (singleScale === drawScale) return;
+      const { width, height, drawn } = await renderOne(opened, 0, (w, h) => ({ left: 0, top: 0, right: w, bottom: h }));
+      if (!current() || !drawn) return;
+      const { image } = drawn;
       canvas.width = image.width;
       canvas.height = image.height;
       canvas.style.width = `${width}px`;
@@ -2174,34 +2227,71 @@ async function showPreview(file: PartialFile, url: string, generation: number, s
       overlayCanvas.style.height = canvas.style.height;
       overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
       ctx.putImageData(image, 0, 0);
+      singleScale = drawScale;
       previewShown = true;
       return;
     }
-    let filled = 0;
-    for (let pageIndex = 0; pageIndex < Math.min(count, PREVIEW_MAX_PAGES) && filled < canvasContainer.clientHeight; pageIndex++) {
+    /** Offset of the page from the top of the scroll content. */
+    let pageTop = 0;
+    for (let pageIndex = 0; pageIndex < Math.min(count, PREVIEW_MAX_PAGES); pageIndex++) {
+      const old = pages[pageIndex];
+      if (!old && pageTop >= canvasContainer.scrollTop + canvasContainer.clientHeight) break;
       // Only what is in view plus a margin, as in renderScrollPage: high zoom levels make whole pages huge.
-      const { width, height, tileCssW, tileCssH, image } = await renderOne(opened, pageIndex,
-        canvasContainer.clientWidth + TILE_MARGIN_CSS, canvasContainer.clientHeight - filled + TILE_MARGIN_CSS);
-      if (!current() || viewMode !== mode) return;
-      if (pageIndex === 0) scrollContainer.innerHTML = '';
-      // No data-page: the scroll-mode handlers look for that and leave these alone.
-      const wrapper = document.createElement('div');
-      wrapper.className = 'scroll-page';
-      wrapper.style.width = `${width}px`;
-      wrapper.style.height = `${height}px`;
-      const pageCanvas = document.createElement('canvas');
-      pageCanvas.className = 'scroll-page-canvas';
-      pageCanvas.width = image.width;
-      pageCanvas.height = image.height;
-      pageCanvas.style.position = 'absolute';
-      pageCanvas.style.left = '0px'; pageCanvas.style.top = '0px';
-      pageCanvas.style.width = `${Math.round(tileCssW)}px`;
-      pageCanvas.style.height = `${Math.round(tileCssH)}px`;
-      pageCanvas.getContext('2d')!.putImageData(image, 0, 0);
-      wrapper.appendChild(pageCanvas);
-      scrollContainer.appendChild(wrapper);
+      const { width, height, drawn } = await renderOne(opened, pageIndex, (w, h) => {
+        const viewW = canvasContainer.clientWidth;
+        const viewH = canvasContainer.clientHeight;
+        // Pages are centred in the width of the widest, or of the container less its padding.
+        const contentW = Math.max(viewW - 32, w, ...pages.map(p => p.width * drawScale / p.scale));
+        const x = canvasContainer.scrollLeft - (contentW - w) / 2;
+        const y = canvasContainer.scrollTop - pageTop;
+        const visLeft = Math.max(0, x);
+        const visTop = Math.max(0, y);
+        const visRight = Math.min(w, x + viewW);
+        const visBottom = Math.min(h, y + viewH);
+        const visible = visRight > visLeft && visBottom > visTop;
+        if (old && (!visible || (old.scale === drawScale && visLeft >= old.tile.left && visTop >= old.tile.top
+          && visRight <= old.tile.right && visBottom <= old.tile.bottom))) return null;
+        if (!visible) return { left: 0, top: 0, right: Math.min(w, viewW + TILE_MARGIN_CSS), bottom: Math.min(h, viewH + TILE_MARGIN_CSS) };
+        return {
+          left: Math.max(0, visLeft - TILE_MARGIN_CSS),
+          top: Math.max(0, visTop - TILE_MARGIN_CSS),
+          right: Math.min(w, visRight + TILE_MARGIN_CSS),
+          bottom: Math.min(h, visBottom + TILE_MARGIN_CSS),
+        };
+      });
+      if (!current()) return;
+      pageTop += height + 16; // The gap between pages.
+      if (!drawn) continue;
+      const { tile, image } = drawn;
+      let entry = old;
+      if (!entry) {
+        // The first page replaces whatever an earlier, superseded preview left.
+        if (pageIndex === 0) scrollContainer.innerHTML = '';
+        // No data-page: the scroll-mode handlers look for that and leave these alone.
+        const wrapper = document.createElement('div');
+        wrapper.className = 'scroll-page';
+        const pageCanvas = document.createElement('canvas');
+        pageCanvas.className = 'scroll-page-canvas';
+        pageCanvas.style.position = 'absolute';
+        wrapper.appendChild(pageCanvas);
+        entry = pages[pageIndex] = { wrapper, canvas: pageCanvas, tile, width, scale: drawScale };
+      }
+      Object.assign(entry, { tile, width, scale: drawScale });
+      entry.wrapper.style.width = `${width}px`;
+      entry.wrapper.style.height = `${height}px`;
+      entry.canvas.width = image.width;
+      entry.canvas.height = image.height;
+      entry.canvas.style.left = `${Math.round(tile.left)}px`;
+      entry.canvas.style.top = `${Math.round(tile.top)}px`;
+      entry.canvas.style.width = `${Math.round(tile.right - tile.left)}px`;
+      entry.canvas.style.height = `${Math.round(tile.bottom - tile.top)}px`;
+      entry.canvas.getContext('2d')!.putImageData(image, 0, 0);
+      if (!old) {
+        scrollContainer.appendChild(entry.wrapper);
+        // A wider page moves the centred pages above it; check their tiles again.
+        if (pages.some(p => p.width < width)) schedulePreviewRedraw();
+      }
       previewShown = true;
-      filled += height;
     }
   };
 
@@ -2223,9 +2313,25 @@ async function showPreview(file: PartialFile, url: string, generation: number, s
     const failed = (err: unknown) => {
       if (!signal.aborted) console.warn('[pdf-viewer] Preview stopped; waiting for the full download:', err);
     };
-    redraw = () => { if (live()) draw(opened, count).catch(failed); };
+    // One draw at a time; requests made meanwhile are served by one more pass.
+    let drawing = false;
+    let again = false;
+    const drawLatest = async () => {
+      again = true;
+      if (drawing) return;
+      drawing = true;
+      try {
+        while (again && live()) {
+          again = false;
+          await draw(opened, count);
+        }
+      } finally {
+        drawing = false;
+      }
+    };
+    redraw = () => { drawLatest().catch(failed); };
     redrawPreview = redraw;
-    await draw(opened, count);
+    await drawLatest();
     // Keep the document for a redraw until the download ends.
     if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
   } catch (err) {

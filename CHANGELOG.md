@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- While a large PDF is still loading, scrolling and zooming now draw the part that comes into view instead of leaving it blank. A zoom level chosen during loading is kept when the document opens.
+
+---
+
 ## [1.3.0]
 
 Large PDFs show their first page sooner.
