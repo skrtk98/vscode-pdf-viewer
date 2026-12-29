@@ -80,7 +80,10 @@ export function createViewer() {
       if (this.className === 'scroll-page') {
         const before = this.parent!.children.slice(0, this.parent!.children.indexOf(this));
         const top = before.reduce((sum, page) => sum + px(page.style.height), 0) - scroller.scrollTop;
-        return { left: 0, top, width: px(this.style.width), height: px(this.style.height) };
+        // Pages are centred in the width of the widest one.
+        const widest = Math.max(...this.parent!.children.map(page => px(page.style.width)));
+        const left = (widest - px(this.style.width)) / 2 - scroller.scrollLeft;
+        return { left, top, width: px(this.style.width), height: px(this.style.height) };
       }
       if (this.className === 'scroll-page-canvas') {
         const page = this.parent!.layoutRect();

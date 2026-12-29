@@ -1,7 +1,7 @@
 import type * as MupdfTypes from 'mupdf';
 import { renderTile } from './raster';
 import { createPageTransform, tileTransform, transformPoint, canvasPointToPage, PageTransform, Matrix, buildOutlineTree, OutlineNode } from './coords';
-import { CharInfo, findClosestChar, computeSelectionQuads, extractSelectedText, expandWordAtChar } from './textSelection';
+import { CharInfo, findClosestChar, findCharAt, computeSelectionQuads, extractSelectedText, expandWordAtChar } from './textSelection';
 import { toBytes, fetchPdf } from './pdfFetch';
 import { PartialFile, RangesUnsupported, fetchRange, untilComplete } from './partialPdf';
 import { showContextMenu } from './contextMenu';
@@ -76,6 +76,8 @@ let sidebarVisible = false;
 let thumbsSidebarVisible = false;
 let selectionPage = 0;
 let zoomDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+/** Whether the zoom was changed before the first document opened, which then keeps it. */
+let zoomChosen = false;
 const MAX_RENDER_SCALE = 8;
 const MAX_PIXMAP_DIM = 8192;
 const TILE_MARGIN_CSS = 600;
@@ -530,7 +532,7 @@ function loadDocument(data: Uint8Array, password?: string): 'opened' | 'password
     stextCache.clear();
 
     const zoom = defaultSettings.defaultZoom;
-    if (!hasLoadedDocument && !previewed && zoom && zoom > 0) {
+    if (!hasLoadedDocument && !zoomChosen && zoom && zoom > 0) {
       scale = zoom;
       zoomInput.value = `${Math.round(scale * 100)}%`;
     }
@@ -745,7 +747,17 @@ function stepScale(dir: 1 | -1): void {
  */
 function applyScale(newScale: number, skipFitDetect = false): void {
   clearSyncTexMarker();
+  const oldScale = scale;
   scale = Math.max(0.05, Math.min(64,newScale));
+  // A zoom chosen before the first document opens is kept when it does.
+  if (!doc && scale !== oldScale) zoomChosen = true;
+  // A preview redraws later: until then, stretch its single page (scroll pages are stretched below).
+  if (preview?.shown && viewMode === 'single') {
+    for (const { style } of [canvas, overlayCanvas]) {
+      style.width = `${Math.round(parseFloat(style.width) * scale / oldScale)}px`;
+      style.height = `${Math.round(parseFloat(style.height) * scale / oldScale)}px`;
+    }
+  }
   zoomInput.value = `${Math.round(scale * 100)}%`;
   if (!skipFitDetect) {
     const fw = doc ? fitWidthScale() : -1;
@@ -1224,7 +1236,7 @@ async function handleDoubleClick(
   isScrollMode: boolean,
 ): Promise<void> {
   const chars = buildCharList(pageIndex);
-  const idx = findClosestChar(chars, devX, devY);
+  const idx = findCharAt(chars, devX, devY);
   if (idx < 0) return;
   const [lo, hi] = expandWordAtChar(chars, idx);
   if (lo < 0) return;
@@ -2262,6 +2274,7 @@ function drawingSettings(pageIndex: number): string {
  * While a large PDF downloads for the first time, draw the pages in view as
  * soon as their bytes are in, fetching those bytes ahead of the download, and
  * then read their text and links so they can be selected and followed.
+ * Scrolling, zooming and resizing draw what comes into view.
  * Search, the outline and thumbnails need the whole file: when it arrives,
  * {@link loadDocument} opens it as usual and draws over the preview.  Any
  * failure just leaves the download to finish.
@@ -2288,6 +2301,11 @@ async function showPreview(file: PartialFile, url: string, generation: number, s
   };
   const run = <T>(attempt: () => T, discard: (result: T) => void = () => {}) =>
     untilComplete(file, fetchBytes, attempt, discard, signal);
+  const zoom = defaultSettings.defaultZoom;
+  if (!zoomChosen && zoom && zoom > 0) {
+    scale = zoom;
+    zoomInput.value = `${Math.round(scale * 100)}%`;
+  }
   let previewDoc: MupdfTypes.Document | null = null;
 
   /** Run an operation on one page, fetching what it reads. */
@@ -2405,12 +2423,6 @@ async function showPreview(file: PartialFile, url: string, generation: number, s
       bounds: new Map([[first, bounds]]), chars: new Map(), links: new Map(), shown: null,
       wake: () => { changed = true; resume?.(); },
     };
-    // Set here rather than on open, so that zooming the preview lasts.
-    const zoom = defaultSettings.defaultZoom;
-    if (zoom && zoom > 0) {
-      scale = zoom;
-      zoomInput.value = `${Math.round(scale * 100)}%`;
-    }
     preview = state;
     previewShown = true;
     totalPages = count;

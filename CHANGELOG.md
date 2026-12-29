@@ -7,6 +7,9 @@ You can start reading a large PDF while it is still loading.
 ### Added
 - While a PDF of 4 MB or more loads for the first time, you can scroll or jump to any page, zoom, select and copy text, and follow links. The viewer reads the parts of the file that each page needs ahead of the rest. Your selection and place in the document are kept when loading finishes. Search, the outline, thumbnails, **Copy Image** and `Ctrl+Click` to the LaTeX source still work once the whole file has loaded.
 
+### Fixed
+- While a large PDF is still loading, scrolling and zooming now draw the part that comes into view instead of leaving it blank. A zoom level chosen during loading is kept when the document opens.
+
 ---
 
 ## [1.3.0]

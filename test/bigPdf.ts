@@ -7,12 +7,13 @@ import mupdf from 'mupdf';
  *
  * @param pages - Number of pages.
  * @param side - Image width and height in pixels; each image is about `3 * side²` bytes.
+ * @param pageWidth - Width in points of each page, by index.
  * @param links - Adds two links to page 1: to page `links.target` (one-based)
  *   over `[50, 50, 150, 100]` and to example.com over `[50, 120, 150, 170]`,
  *   in page space.
  * @returns The file.
  */
-export function bigPdf(pages = 12, side = 400, links?: { target: number }): Uint8Array {
+export function bigPdf(pages = 12, side = 400, pageWidth = (_page: number) => 612, links?: { target: number }): Uint8Array {
   const doc = new mupdf.PDFDocument();
   const font = doc.addSimpleFont(new mupdf.Font('Times-Roman'));
   let seed = 12345;
@@ -30,7 +31,7 @@ export function bigPdf(pages = 12, side = 400, links?: { target: number }): Uint
   for (let i = 0; i < pages; i++) {
     const resources = doc.addObject({ XObject: { Im0: images[i] }, Font: { F1: font } });
     const contents = `q 400 0 0 400 100 300 cm /Im0 Do Q BT /F1 36 Tf 100 150 Td (Page ${i + 1}) Tj ET`;
-    doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, resources, contents));
+    doc.insertPage(-1, doc.addPage([0, 0, pageWidth(i), 792], 0, resources, contents));
   }
   if (links) {
     const page = doc.loadPage(0);

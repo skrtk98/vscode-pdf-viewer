@@ -504,6 +504,134 @@ describe('progressive loading', () => {
     await load;
   });
 
+  /** Start loading with the download held, and wait for the preview's first page. */
+  const startPreview = async (extra: Record<string, unknown> = {}) => {
+    viewer = createViewer();
+    viewer.layoutPages();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0, ...extra });
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children[0]?.children[0].image !== undefined);
+    return { v: viewer, load, container, finish: async () => { slow.open(); await load; } };
+  };
+  /** Wait out the delay after a zoom change and the fetches of the redraw. */
+  const redrawn = async (done: () => boolean) => {
+    await new Promise(r => setTimeout(r, 200));
+    await settle(done);
+  };
+  const tileOf = (wrapper: any) => {
+    const { left, top, width, height } = wrapper.children[0].style;
+    return [left, top, width, height].map(parseFloat);
+  };
+
+  it('draws the part scrolled into view during a preview', async () => {
+    const { v, container, finish } = await startPreview({ defaultZoom: 8 });
+    const wrapper = container.children[0];
+    const scroller = v.element('canvas-container');
+    scroller.scrollLeft = 2000;
+    scroller.scrollTop = 3000;
+    await scroller.dispatch('scroll');
+    await redrawn(() => tileOf(wrapper)[0] > 0);
+    expect(container.children).toHaveLength(30);
+    expect(container.children[0]).toBe(wrapper);
+    expect(tileOf(wrapper)).toEqual([1400, 2400, 2000, 1800]);
+    const canvas = wrapper.children[0];
+    expect([canvas.image.width, canvas.image.height]).toEqual([2000, 1800]);
+    await finish();
+  });
+
+  it('draws a later page once the preview is scrolled near it', async () => {
+    const { v, container, finish } = await startPreview();
+    // Every page has its place from the start; only those near the view are drawn.
+    expect(container.children).toHaveLength(30);
+    expect(container.children[2].children[0].image).toBeUndefined();
+    const scroller = v.element('canvas-container');
+    scroller.scrollTop = 1000;
+    await scroller.dispatch('scroll');
+    await redrawn(() => container.children[2].children[0].image !== undefined);
+    expect(container.children[2].children[0].image).toBeDefined();
+    await finish();
+  });
+
+  it('redraws a page that a wider next page moves sideways', async () => {
+    viewer = createViewer();
+    viewer.layoutPages();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    viewer.served.set('pdf:mixed', { bytes: bigPdf(30, 400, page => page ? 792 : 612), gate: slow.promise });
+    const load = viewer.loadUrl('pdf:mixed', { loadId: 0, defaultZoom: 8 });
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children[0]?.children[0].image !== undefined);
+    const scroller = viewer.element('canvas-container');
+    // The bottom right corner of the first page, where the second one comes into view.
+    scroller.scrollLeft = 612 * 8 - 800;
+    scroller.scrollTop = 792 * 8 + 32 - 600;
+    await scroller.dispatch('scroll');
+    await redrawn(() => container.children[1].children[0].image !== undefined);
+    // The first page is now centred 720 pixels further right.
+    await redrawn(() => tileOf(container.children[0])[0] === 2776);
+    expect(tileOf(container.children[0])[0]).toBe(612 * 8 - 800 - 720 - 600);
+    slow.open();
+    await load;
+  });
+
+  it('still draws the preview when the zoom changes while the first page is being drawn', async () => {
+    viewer = createViewer();
+    viewer.layoutPages();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    viewer.evaluate(`{
+      const render = renderTile;
+      let zoomed = false;
+      renderTile = (...args) => {
+        if (!zoomed) { zoomed = true; setScale(2); }
+        return render(...args);
+      };
+    }`);
+    const slow = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0 });
+    const container = viewer.element('scroll-container');
+    await redrawn(() => container.children[0]?.children[0].image !== undefined);
+    expect(container.children[0].style.width).toBe(`${612 * 2}px`);
+    expect(container.children[0].children[0].image.width).toBe(612 * 2);
+    slow.open();
+    await load;
+  });
+
+  it('redraws the preview at a new zoom level and keeps that level when the file opens', async () => {
+    const { v, container, finish } = await startPreview({ defaultZoom: 1 });
+    const wrapper = container.children[0];
+    v.evaluate('setScale(8);');
+    // Stretched at once, then drawn again.
+    expect(wrapper.style.width).toBe(`${612 * 8}px`);
+    await redrawn(() => wrapper.children[0].width === 1400);
+    expect([wrapper.children[0].width, wrapper.children[0].height]).toEqual([1400, 1200]);
+    await finish();
+    expect(v.evaluate('scale')).toBe(8);
+    expect(container.children[0].style.width).toBe(`${612 * 8}px`);
+  });
+
+  it('keeps a zoom level chosen before the preview has anything to show', async () => {
+    viewer = createViewer();
+    viewer.layoutPages();
+    viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
+    const slow = gate();
+    const ranges = gate();
+    viewer.served.set('pdf:big', { bytes, gate: slow.promise, rangeGate: ranges.promise });
+    const load = viewer.loadUrl('pdf:big', { loadId: 0, defaultZoom: 1 });
+    await settle(() => viewer!.requests.length > 1);
+    viewer.evaluate('setScale(2);');
+    ranges.open();
+    const container = viewer.element('scroll-container');
+    await settle(() => container.children[0]?.children[0].image !== undefined);
+    expect(container.children[0].children[0].image.width).toBe(612 * 2);
+    slow.open();
+    await load;
+    expect(viewer.evaluate('scale')).toBe(2);
+  });
+
   it('cancels its range requests when the download finishes first', async () => {
     viewer = createViewer();
     viewer.evaluate('PROGRESSIVE_MIN_BYTES = 0;');
@@ -549,9 +677,9 @@ describe('progressive loading', () => {
     expect(viewer.evaluate('totalPages')).toBe(30);
   });
 
-  const linked = bigPdf(30, 400, { target: 20 });
+  const linked = bigPdf(30, 400, undefined, { target: 20 });
   /** A preview of `linked` whose download stays half done until `download.open()`. */
-  const startPreview = async (mode = 'scroll') => {
+  const startLinkedPreview = async (mode = 'scroll') => {
     const v = viewer = createViewer();
     v.layoutPages();
     v.evaluate(`PROGRESSIVE_MIN_BYTES = 0; setViewMode('${mode}');`);
@@ -570,7 +698,7 @@ describe('progressive loading', () => {
   };
 
   it('draws further pages as they are scrolled to, fetching what they need', async () => {
-    const { v, download, load } = await startPreview();
+    const { v, download, load } = await startLinkedPreview();
     expect(scrollPage(v, 19).children[0].image).toBeUndefined();
     const fetched = rangeBytes(v);
 
@@ -593,7 +721,7 @@ describe('progressive loading', () => {
 
   for (const mode of ['scroll', 'single']) {
     it(`selects text on a preview page in ${mode} mode and keeps it when the document opens`, async () => {
-      const { v, download, load } = await startPreview(mode);
+      const { v, download, load } = await startLinkedPreview(mode);
       // "Page 1" has its baseline 150 points above the bottom of the page.
       const { target, event } = clientPoint(v, mode, 110, 630);
       await target.dispatch('dblclick', event);
@@ -609,7 +737,7 @@ describe('progressive loading', () => {
     });
 
     it(`follows links on a preview page in ${mode} mode`, async () => {
-      const { v, download, load } = await startPreview(mode);
+      const { v, download, load } = await startLinkedPreview(mode);
       const click = async (x: number, y: number) => {
         const { target, event } = clientPoint(v, mode, x, y);
         await target.dispatch('mousedown', event);
@@ -632,7 +760,7 @@ describe('progressive loading', () => {
   }
 
   it('redraws the preview at a new zoom and keeps that zoom when the document opens', async () => {
-    const { v, download, load } = await startPreview();
+    const { v, download, load } = await startLinkedPreview();
     v.evaluate('applyScale(2)');
     await settle(() => scrollPage(v, 0).children[0].image.width > 612);
     expect(scrollPage(v, 0).style.width).toBe('1224px');
@@ -642,8 +770,30 @@ describe('progressive loading', () => {
     expect(v.evaluate('scale')).toBe(2);
   });
 
+  it('stretches the single preview page to a new zoom until it is redrawn', async () => {
+    const { v, download, load } = await startLinkedPreview('single');
+    const canvas = v.element('pdf-canvas');
+    v.evaluate('applyScale(2)');
+    expect([canvas.style.width, canvas.style.height]).toEqual(['1224px', '1584px']);
+    await settle(() => canvas.width === 1224);
+    expect(canvas.width).toBe(1224);
+    download.open();
+    await load;
+  });
+
+  it('picks the word under a double-click on a preview page, not the nearest character', async () => {
+    const { v, download, load } = await startLinkedPreview();
+    // Just inside the right edge of the "e" of "Page 1", where the space's centre is nearer.
+    const { target, event } = clientPoint(v, 'scroll', 169, 630);
+    await target.dispatch('dblclick', event);
+    await v.evaluate('copySelection()');
+    expect(v.clipboard).toEqual(['Page']);
+    download.open();
+    await load;
+  });
+
   it('can still return to a drawn page after range requests stop working', async () => {
-    const { v, download, load } = await startPreview('single');
+    const { v, download, load } = await startLinkedPreview('single');
     const canvas = v.element('pdf-canvas');
     (v.served.get('pdf:linked') as { noRanges?: boolean }).noRanges = true;
     const requests = v.requests.length;
@@ -660,7 +810,7 @@ describe('progressive loading', () => {
   });
 
   it('stops answering clicks on an old preview once a newer load starts', async () => {
-    const { v, download, load } = await startPreview();
+    const { v, download, load } = await startLinkedPreview();
     const { target, event } = clientPoint(v, 'scroll', 110, 630);
     await target.dispatch('dblclick', event);
     const next = gate();
@@ -718,6 +868,31 @@ describe('document selection lifecycle', () => {
     expect(viewer.clipboard).toEqual(['Hello']);
     expect(viewer.element('search-overlay').fills).toEqual([]);
   });
+  for (const mode of ['single', 'scroll']) {
+    it(`selects a word from its edge but nothing from a space in ${mode} mode`, async () => {
+      viewer = createViewer();
+      viewer.evaluate(`viewMode = '${mode}';`);
+      await viewer.load('searchable');
+      viewer.evaluate(mode === 'scroll' ? 'renderScrollPage(0)' : 'renderPage()');
+      const root = viewer.element(mode === 'single' ? 'pdf-canvas' : 'scroll-container');
+      const target = mode === 'single' ? root : root.querySelector('[data-page="0"]')!.querySelector('.scroll-page-canvas')!;
+      const geometry = mode === 'single' ? 'singleTransform' : 'scrollTransforms.get(0)';
+      // Double-click a fraction of the way across a character of "Hello World".
+      const dblclick = async (index: number, fraction: number) => {
+        const point = viewer!.evaluate(`{ const q = buildCharList(0)[${index}].quad;
+          transformPoint(${geometry}.matrix, q[0] + (q[2] - q[0]) * ${fraction}, (q[1] + q[5]) / 2) }`);
+        await root.dispatch('dblclick', { target, clientX: point.x * target.rect.width / target.width, clientY: point.y * target.rect.height / target.height });
+        await viewer!.evaluate('copySelection()');
+      };
+      await dblclick(5, 0.5);
+      expect(viewer.clipboard).toEqual([]);
+      await dblclick(6, 0.05);
+      expect(viewer.clipboard).toEqual(['World']);
+      // A space leaves the existing selection alone.
+      await dblclick(5, 0.5);
+      expect(viewer.clipboard).toEqual(['World', 'World']);
+    });
+  }
   it('does not paint a previous page selection on the next single page', async () => {
     viewer = createViewer();
     viewer.evaluate("viewMode = 'single';");
