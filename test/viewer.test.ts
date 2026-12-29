@@ -526,6 +526,23 @@ describe('progressive loading', () => {
     return [left, top, width, height].map(parseFloat);
   };
 
+  it('draws only a view-sized tile of a page ahead of the view at a high zoom', async () => {
+    const { v, container, finish } = await startPreview({ defaultZoom: 8 });
+    const next = container.children[1];
+    const scroller = v.element('canvas-container');
+    // The second page starts 100 pixels below the view.
+    scroller.scrollTop = 792 * 8 - 600 - 100;
+    await scroller.dispatch('scroll');
+    await redrawn(() => next.children[0].image !== undefined);
+    expect([next.children[0].width, next.children[0].height]).toEqual([1400, 1200]);
+    // Once in view, the part shown is drawn.
+    scroller.scrollTop = 792 * 8 + 3000;
+    await scroller.dispatch('scroll');
+    await redrawn(() => tileOf(next)[1] > 0);
+    expect(tileOf(next)).toEqual([0, 2400, 1400, 1800]);
+    await finish();
+  });
+
   it('draws the part scrolled into view during a preview', async () => {
     const { v, container, finish } = await startPreview({ defaultZoom: 8 });
     const wrapper = container.children[0];

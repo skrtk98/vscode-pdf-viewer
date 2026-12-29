@@ -225,7 +225,8 @@ function clampRenderScale(rs: number, w: number, h: number): number {
  *
  * Returns the visible area of the page expanded by {@link TILE_MARGIN_CSS} on
  * all sides, clamped to the page bounds.  If the page is not in the viewport
- * the full page bounds are returned as a fallback.
+ * the full page bounds are returned as a fallback, or in a preview the
+ * top-left part of the page, no larger than the view plus one margin.
  *
  * @param pageIndex - Zero-based page index.
  * @param displayW - Page display width in PDF user-space units (after rotation).
@@ -251,6 +252,13 @@ function getScrollPageTileCSS(
   const visBottom = Math.min(pageCssH, containerRect.bottom - wrapperRect.top);
 
   if (visRight <= visLeft || visBottom <= visTop) {
+    // A preview draws ahead of the view, where a whole page at a high zoom would be huge.
+    if (!doc) return {
+      left: 0,
+      top: 0,
+      right: Math.min(pageCssW, canvasContainer.clientWidth + TILE_MARGIN_CSS),
+      bottom: Math.min(pageCssH, canvasContainer.clientHeight + TILE_MARGIN_CSS),
+    };
     return { left: 0, top: 0, right: pageCssW, bottom: pageCssH };
   }
 
