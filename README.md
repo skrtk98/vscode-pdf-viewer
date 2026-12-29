@@ -16,7 +16,7 @@ Keep a generated PDF beside its source while you work.
 For LaTeX, Typst, or other tools that generate PDFs, rebuild the document and the viewer reloads the updated file from disk.
 Use your existing build tools; MuPDF Viewer handles viewing and navigation.
 
-Large PDFs open quickly too: the first page appears as soon as the parts of the file it needs have loaded, before the rest of the file. Over Remote-SSH, the viewer streams the file at the speed of the connection and shows how much has loaded.
+Large PDFs open quickly too: the first page appears as soon as the parts of the file it needs have loaded, before the rest of the file. While the rest loads, you can scroll or jump to other pages, select and copy text, and follow links. Search, the outline and thumbnails work once the whole file has loaded. Over Remote-SSH, the viewer streams the file at the speed of the connection and shows how much has loaded.
 
 ## Highlights
 
