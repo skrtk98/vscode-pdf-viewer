@@ -1,6 +1,7 @@
 # 対象リポジトリの .github/workflows/ に置く。
 # issue にラベル agent:run か agent:plan が付いたら、octocoder リポジトリのワークフローを起動する。
 # ほかの issue の前提（Blocked by）になっている issue が閉じたときも起動し、それを待っていた issue に着手させる。
+# PR にラベル agent:review か agent:merge が付いたときは、レビューとマージのワークフローを起動する。
 # 必要なもの（対象リポジトリの Settings → Secrets and variables → Actions）：
 #   secret OCTOCODER_DISPATCH_TOKEN：octocoder リポジトリだけに Actions: Read and write を与えた fine-grained PAT
 # 信頼判定は octocoder 側で改めて行う。ここではラベル名だけを見る。
@@ -9,14 +10,19 @@ name: octocoder trigger
 on:
   issues:
     types: [labeled, closed]
+  # PR のコードは取得も実行もしない。競合している PR でも動くよう、pull_request ではなくこちらを使う。
+  pull_request_target:
+    types: [labeled]
 
 permissions: {}
 
 jobs:
-  dispatch:
+  octocoder-dispatch:
     if: >-
-      github.event.action == 'closed' && github.event.issue.issue_dependencies_summary.total_blocking > 0
-      || github.event.action == 'labeled'
+      github.event_name == 'pull_request_target'
+      && (github.event.label.name == 'agent:review' || github.event.label.name == 'agent:merge')
+      || github.event_name == 'issues' && github.event.action == 'closed' && github.event.issue.issue_dependencies_summary.total_blocking > 0
+      || github.event_name == 'issues' && github.event.action == 'labeled'
       && (github.event.label.name == 'agent:run' || github.event.label.name == 'agent:plan')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -26,9 +32,13 @@ jobs:
           OCTOCODER_REPO: ${{ vars.OCTOCODER_REPO || 'skrtk98/octocoder' }}
           OCTOCODER_REF: ${{ vars.OCTOCODER_REF || 'main' }}
           REPO: ${{ github.repository }}
-          ISSUE: ${{ github.event.issue.number }}
+          WORKFLOW: ${{ github.event_name == 'issues' && 'octocoder.yml' || 'pull.yml' }}
+          KIND: ${{ github.event_name == 'issues' && 'issue' || 'pull' }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         # gh workflow run は既定ブランチを GraphQL で調べるため、Actions 権限だけの PAT では失敗する。
         # REST の dispatch API を直接呼ぶ（必要な権限は Actions: write だけ）。
         run: >-
-          gh api -X POST "repos/$OCTOCODER_REPO/actions/workflows/octocoder.yml/dispatches"
-          -f ref="$OCTOCODER_REF" -f "inputs[repo]=$REPO" -f "inputs[issue]=$ISSUE"
+          gh api -X POST "repos/$OCTOCODER_REPO/actions/workflows/$WORKFLOW/dispatches"
+          -f ref="$OCTOCODER_REF" -f "inputs[repo]=$REPO" -f "inputs[$KIND]=$NUMBER"
+          ${HEAD:+-f "inputs[head]=$HEAD"}
